@@ -1,0 +1,96 @@
+name: CI Quality Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install ruff mypy bandit pip-audit
+      - name: Ruff Check
+        run: ruff check gateway tests
+      - name: Mypy Strict Check
+        run: mypy gateway
+      - name: Bandit SAST Scan
+        run: bandit -r gateway -f txt
+      - name: Pip Audit CVE Scan
+        run: pip-audit
+
+  test-python-312:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: guardrail_gateway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio pytest-cov httpx
+      - name: Run Pytest Suite under Python 3.12
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
+          REDIS_URL: redis://localhost:6379/0
+        run: |
+          pytest tests/ -v --cov=gateway --cov-report=term-missing
+
+  docker-compose-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build and launch Docker Compose stack
+        run: |
+          docker compose up -d --build
+      - name: Wait for services and perform readiness check
+        run: |
+          sleep 15
+          curl --fail --retry 10 --retry-delay 3 http://localhost:8080/ready
+          curl --fail -X POST http://localhost:8080/v1/chat/completions \
+            -H "Authorization: Bearer gr_live_test_key_0000000000000000" \
+            -H "Content-Type: application/json" \
+            -d '{"model": "gpt-4o", "messages": [{"role": "user", "content": "Ping"}]}' || true
+      - name: Teardown
+        if: always()
+        run: docker compose down -v

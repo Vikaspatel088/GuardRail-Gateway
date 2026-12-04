@@ -1,0 +1,7 @@
+[allowlist]
+description = "Ignore virtual environments and build artifacts"
+paths = [
+  '''(?i)\.venv/''',
+  '''(?i)\.git/''',
+  '''(?i)__pycache__/'''
+]

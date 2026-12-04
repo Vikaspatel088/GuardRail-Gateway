@@ -1,0 +1,31 @@
+# Pre-commit configuration for GuardRail Gateway
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff-check
+        entry: .venv/Scripts/ruff.exe check --fix
+        language: system
+        types: [python]
+        files: ^(gateway|tests)/
+
+      - id: ruff-format
+        name: ruff-format
+        entry: .venv/Scripts/ruff.exe format --check
+        language: system
+        types: [python]
+        files: ^(gateway|tests)/
+
+      - id: mypy
+        name: mypy-strict
+        entry: .venv/Scripts/mypy.exe gateway
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: gitleaks
+        name: gitleaks-detect
+        entry: C:/Users/Vikas/AppData/Local/Microsoft/WinGet/Packages/Gitleaks.Gitleaks_Microsoft.Winget.Source_8wekyb3d8bbwe/gitleaks.exe dir --no-banner -c .gitleaks.toml
+        language: system
+        pass_filenames: false
+        always_run: true

@@ -1,0 +1,93 @@
+version: "3.8"
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: guardrail-gateway
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - GATEWAY_ENV=production
+      - GATEWAY_HOST=0.0.0.0
+      - GATEWAY_PORT=8080
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/guardrail_gateway
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_FAIL_CLOSED=true
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-gr_admin_dev_token_change_in_production}
+      - MOCK_PROVIDER_ENABLED=true
+      - MOCK_DEFAULT_LATENCY_MS=20
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - guardrail-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: guardrail-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: guardrail_gateway
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - guardrail-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d guardrail_gateway"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: guardrail-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    networks:
+      - guardrail-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: guardrail-dashboard
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      gateway:
+        condition: service_healthy
+    networks:
+      - guardrail-net
+
+networks:
+  guardrail-net:
+    driver: bridge
+
+volumes:
+  pgdata:
+  redisdata:

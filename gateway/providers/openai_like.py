@@ -1,0 +1,110 @@
+"""Real OpenAI-compatible HTTP upstream provider using connection pooling."""
+
+import json
+import logging
+from collections.abc import AsyncGenerator
+
+import httpx
+
+from gateway.providers.base import BaseLLMProvider
+from gateway.schemas import (
+    ChatCompletionChunk,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class OpenAILikeProvider(BaseLLMProvider):
+    """Upstream client connecting to real OpenAI or OpenAI-compatible endpoints."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str | None = None,
+        timeout_seconds: float = 25.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout_seconds
+        self.client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_seconds),
+            limits=httpx.Limits(max_keepalive_connections=50, max_connections=200),
+        )
+
+    def _get_headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    async def complete(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        """Forward non-streaming chat completion to upstream provider."""
+        url = f"{self.base_url}/chat/completions"
+        payload = request.model_dump(exclude_none=True)
+        payload["stream"] = False
+
+        try:
+            response = await self.client.post(url, json=payload, headers=self._get_headers())
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            raise TimeoutError("Upstream provider request timed out") from exc
+        except Exception as exc:
+            logger.error("Upstream HTTP connection error: %s", exc)
+            raise RuntimeError("Upstream provider connection error") from exc
+
+        if response.status_code != 200:
+            logger.warning("Upstream returned HTTP %d", response.status_code)
+            raise RuntimeError(f"Upstream provider returned status {response.status_code}")
+
+        try:
+            data = response.json()
+            return ChatCompletionResponse.model_validate(data)
+        except Exception as exc:
+            logger.error("Error parsing upstream response: %s", exc)
+            raise RuntimeError("Invalid response structure from upstream provider") from exc
+
+    async def stream_complete(
+        self, request: ChatCompletionRequest
+    ) -> AsyncGenerator[ChatCompletionChunk, None]:
+        """Forward streaming chat completion to upstream provider via SSE."""
+        url = f"{self.base_url}/chat/completions"
+        payload = request.model_dump(exclude_none=True)
+        payload["stream"] = True
+
+        headers = self._get_headers()
+        headers["Accept"] = "text/event-stream"
+
+        try:
+            async with self.client.stream("POST", url, json=payload, headers=headers) as response:
+                if response.status_code != 200:
+                    raise RuntimeError(f"Upstream stream returned HTTP {response.status_code}")
+
+                async for line in response.aiter_lines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if line.startswith("data: "):
+                        data_str = line[6:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk_dict = json.loads(data_str)
+                            yield ChatCompletionChunk.model_validate(chunk_dict)
+                        except Exception as parse_err:
+                            logger.debug("Skipping unparseable SSE chunk: %s", parse_err)
+        except TimeoutError as exc:
+            raise TimeoutError("Upstream stream timed out") from exc
+
+    async def check_health(self) -> bool:
+        """Health probe to upstream /models or ping."""
+        url = f"{self.base_url}/models"
+        try:
+            resp = await self.client.get(url, headers=self._get_headers(), timeout=5.0)
+            return resp.status_code == 200
+        except Exception:
+            return False
