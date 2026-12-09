@@ -11,6 +11,9 @@ RUN npm run build
 # Stage 2: Minimal unprivileged Nginx runner
 FROM nginxinc/nginx-unprivileged:alpine
 
+USER 0
+RUN apk update && apk upgrade --no-cache
+
 COPY --chown=101:101 --from=builder /app/dist /usr/share/nginx/html
 COPY --chown=101:101 nginx.conf /etc/nginx/conf.d/default.conf
 
