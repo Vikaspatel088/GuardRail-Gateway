@@ -606,4 +606,240 @@ describe('Dashboard Contract Views & Security Tests', () => {
     expect(screen.getByText('FLAGGED')).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent(/Unauthorized/);
   });
+
+  it('UX & Accessibility: Overview hides revoked keys, Policy marks revoked keys, Playground labels controls', async () => {
+    const revokedKey: ApiKeyItem = {
+      ...sampleKey,
+      id: 9,
+      name: 'Retired Key',
+      key_prefix: 'gr_live_revoked',
+      active: false,
+      revoked_at: '2026-12-08T10:00:00Z',
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/admin/stats') {
+          return new Response(
+            JSON.stringify({
+              total_requests: 5,
+              blocked_requests: 1,
+              blocked_rate: 20,
+              total_cost_usd: 0.01,
+              estimated_cost_saved_usd: 0.005,
+              p95_overhead_ms: 8.5,
+              active_keys_count: 1,
+              key_stats: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url === '/admin/keys') {
+          return new Response(JSON.stringify([revokedKey, sampleKey]), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      })
+    );
+
+    const { unmount } = render(
+      <AuthProvider>
+        <AuthBootstrapped>
+          <OverviewView />
+        </AuthBootstrapped>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Prod Service Key')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Retired Key')).not.toBeInTheDocument();
+    expect(screen.getByText(/1 revoked key hidden/i)).toBeInTheDocument();
+    unmount();
+
+    const { unmount: unmountPolicy } = render(
+      <AuthProvider>
+        <AuthBootstrapped>
+          <PolicyView />
+        </AuthBootstrapped>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Select Target Key')).toBeInTheDocument();
+    });
+    const policySelect = screen.getByLabelText('Select Target Key') as HTMLSelectElement;
+    // Defaults to first active key (id=1), not revoked key (id=9)
+    expect(policySelect.value).toBe('1');
+    expect(screen.getByText(/Retired Key.*\[Revoked\]/)).toBeInTheDocument();
+    unmountPolicy();
+
+    render(
+      <AuthProvider>
+        <AuthBootstrapped>
+          <PlaygroundView />
+        </AuthBootstrapped>
+      </AuthProvider>
+    );
+    expect(screen.getByLabelText('PII Redaction Mode')).toBeInTheDocument();
+    expect(screen.getByLabelText('Injection Defense Mode')).toBeInTheDocument();
+    expect(screen.getByLabelText('Test Message Body')).toBeInTheDocument();
+  });
+
+  it('Design System: supports light/dark theme toggle without localStorage, PolicyView unsaved/discard state, Overview unavailable distinction, and LiveTraffic search/drawer', async () => {
+    const localSetItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/admin/stats') return new Response('{}', { status: 500 });
+        if (url === '/admin/keys') return new Response(JSON.stringify([sampleKey]), { status: 200 });
+        if (url.startsWith('/admin/requests')) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 21,
+                request_id: 'req_search_target_111',
+                key_id: 1,
+                key_prefix: 'gr_live_abcd1234',
+                model: 'gpt-4o-mini',
+                provider: 'mock',
+                status_code: 200,
+                decision: 'allow',
+                decisions: {},
+                injection_score: 0.02,
+                pii_counts: { email: 1 },
+                cache_status: 'miss',
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                cost_usd: 0.0002,
+                latency_ms: 14,
+                overhead_ms: 2.0,
+                created_at: '2026-12-09T10:00:00Z',
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('', { status: 200 });
+      })
+    );
+
+    const { unmount: unmountApp } = render(<App />);
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    fireEvent.click(screen.getByLabelText('Switch to light theme'));
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(localSetItemSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText('Switch to dark theme'));
+    unmountApp();
+
+    const { unmount: unmountOverview } = render(
+      <AuthProvider>
+        <AuthBootstrapped>
+          <OverviewView />
+        </AuthBootstrapped>
+      </AuthProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getAllByText('Telemetry unavailable').length).toBe(4);
+    });
+    expect(screen.getByText('Decision Distribution')).toBeInTheDocument();
+    unmountOverview();
+
+    const { unmount: unmountPolicy } = render(
+      <AuthProvider>
+        <AuthBootstrapped>
+          <PolicyView />
+        </AuthBootstrapped>
+      </AuthProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText('Injection Defense Policy')).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText('Injection Defense Policy'), { target: { value: 'flag' } });
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Discard Changes'));
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    expect((screen.getByLabelText('Injection Defense Policy') as HTMLSelectElement).value).toBe('block');
+    unmountPolicy();
+
+    render(
+      <AuthProvider>
+        <AuthBootstrapped>
+          <LiveTrafficView />
+        </AuthBootstrapped>
+      </AuthProvider>
+    );
+    await waitFor(() => {
+      expect(screen.getByText('gpt-4o-mini')).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText('Search telemetry events'), {
+      target: { value: 'nonexistent-query' },
+    });
+    expect(screen.getByText(/No events match your current decision or search filter/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Search telemetry events'), {
+      target: { value: 'gpt-4o-mini' },
+    });
+    fireEvent.click(screen.getByText('gpt-4o-mini'));
+    expect(screen.getByRole('dialog', { name: 'Telemetry Event Details' })).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('Close detail drawer'));
+    expect(screen.queryByRole('dialog', { name: 'Telemetry Event Details' })).not.toBeInTheDocument();
+  });
+
+  it('PolicyView warns and confirms before saving a per-entity PII off override and normalizes dirty checks', async () => {
+    const confirmSpy = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.stubGlobal('confirm', confirmSpy);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/admin/keys' && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify([sampleKey]), { status: 200 });
+      }
+      if (url === '/admin/keys/1' && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ ...sampleKey, ...body }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthProvider>
+        <AuthBootstrapped>
+          <PolicyView />
+        </AuthBootstrapped>
+      </AuthProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('secret')).toBeInTheDocument();
+    });
+
+    // Toggle secret -> block then back to inherit -> should clear dirty badge cleanly
+    fireEvent.change(screen.getByLabelText('secret'), { target: { value: 'block' } });
+    expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('secret'), { target: { value: 'inherit' } });
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+
+    // Setting per-entity secret=off shows safety warning and triggers confirm on save
+    fireEvent.change(screen.getByLabelText('secret'), { target: { value: 'off' } });
+    expect(screen.getByText(/disabling a guardrail or per-entity pii rule/i)).toBeInTheDocument();
+
+    // First click: declined confirmation -> must NOT send PATCH
+    fireEvent.click(screen.getByText('Apply Policy Changes'));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      '/admin/keys/1',
+      expect.objectContaining({ method: 'PATCH' })
+    );
+
+    // Second click: confirmed -> sends PATCH
+    fireEvent.click(screen.getByText('Apply Policy Changes'));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/admin/keys/1',
+        expect.objectContaining({ method: 'PATCH' })
+      );
+    });
+  });
 });

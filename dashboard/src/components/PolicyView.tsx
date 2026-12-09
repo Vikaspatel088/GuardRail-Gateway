@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { ApiKeyItem } from '../types';
-import { Save, Check } from 'lucide-react';
+import { Panel, PanelHeader, StatusIndicator, AlertBanner } from './ui/Primitives';
+import { Save, Check, RotateCcw, ShieldAlert } from 'lucide-react';
 
 const PII_ENTITY_TYPES = [
   'email',
@@ -14,6 +16,7 @@ const PII_ENTITY_TYPES = [
 
 export const PolicyView: React.FC = () => {
   const { adminToken } = useAuth();
+  const { notify } = useToast();
   const [keys, setKeys] = useState<ApiKeyItem[]>([]);
   const [selectedKeyId, setSelectedKeyId] = useState<number | null>(null);
   const [piiMode, setPiiMode] = useState('mask');
@@ -42,19 +45,43 @@ export const PolicyView: React.FC = () => {
     fetch('/admin/keys', { headers: { Authorization: `Bearer ${adminToken}` } })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((data: ApiKeyItem[]) => {
-        setKeys(data);
-        if (data.length > 0) {
-          syncPolicyFromKey(data[0]);
+        const sorted = [...data].sort((a, b) => Number(b.active) - Number(a.active));
+        setKeys(sorted);
+        if (sorted.length > 0) {
+          syncPolicyFromKey(sorted.find((k) => k.active) ?? sorted[0]);
         }
       })
       .catch((err) => {
         setKeys([]);
-        setError(`Failed to load API keys (${err instanceof Error ? err.message : 'network error'}).`);
+        setError(
+          `Failed to load API keys (${err instanceof Error ? err.message : 'network error'}).`
+        );
       })
       .finally(() => {
         setIsLoading(false);
       });
   }, [adminToken]);
+
+  const selectedKey = keys.find((k) => k.id === selectedKeyId) ?? null;
+  const hasDisabledEntityOverride = Object.values(piiTypeConfig).some((v) => v === 'off');
+
+  const isDirty = (() => {
+    if (!selectedKey) return false;
+    if (piiMode !== selectedKey.pii_mode) return true;
+    if (injectionMode !== selectedKey.injection_mode) return true;
+    if (restorePii !== selectedKey.restore_pii) return true;
+    if (piiTypeDirty) {
+      const orig = selectedKey.pii_type_config || {};
+      const normCurr = Object.keys(piiTypeConfig)
+        .sort()
+        .map((k) => [k, piiTypeConfig[k]]);
+      const normOrig = Object.keys(orig)
+        .sort()
+        .map((k) => [k, orig[k]]);
+      if (JSON.stringify(normCurr) !== JSON.stringify(normOrig)) return true;
+    }
+    return false;
+  })();
 
   const handleKeyChange = (nextKeyId: number) => {
     setSaved(false);
@@ -68,6 +95,7 @@ export const PolicyView: React.FC = () => {
   };
 
   const handlePiiTypeChange = (entityType: string, action: string) => {
+    setSaved(false);
     setPiiTypeDirty(true);
     setPiiTypeConfig((prev) => {
       const next = { ...prev };
@@ -80,11 +108,22 @@ export const PolicyView: React.FC = () => {
     });
   };
 
+  const handleDiscard = () => {
+    if (selectedKey) {
+      syncPolicyFromKey(selectedKey);
+      setSaved(false);
+    }
+  };
+
   const handleSave = async () => {
     if (!adminToken || !selectedKeyId || isSaving) return;
 
-    if (injectionMode === 'off' || piiMode === 'off') {
-      if (!confirm('Warning: Lowering security protections will disable core guardrails. Proceed?')) {
+    if (injectionMode === 'off' || piiMode === 'off' || hasDisabledEntityOverride) {
+      if (
+        !confirm(
+          'Warning: Lowering security protections (or disabling a per-entity PII rule) will weaken core guardrails. Proceed?'
+        )
+      ) {
         return;
       }
     }
@@ -119,7 +158,8 @@ export const PolicyView: React.FC = () => {
       setKeys((prev) => prev.map((k) => (k.id === updatedKey.id ? updatedKey : k)));
       syncPolicyFromKey(updatedKey);
       setSaved(true);
-      setTimeout(() => setSaved(false), 2000);
+      notify(`Policy updated for "${updatedKey.name}"`, 'success');
+      setTimeout(() => setSaved(false), 2500);
     } catch {
       setError('Unable to reach gateway while saving policy.');
     } finally {
@@ -128,137 +168,228 @@ export const PolicyView: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 max-w-4xl">
-      <div>
-        <h2 className="text-xl font-bold text-gray-100">Guardrail Policy Configuration</h2>
-        <p className="text-sm text-gray-400">
-          Configure per-key privacy policies, injection thresholds, and streaming placeholder restoration.
-        </p>
+    <div className="space-y-6 max-w-4xl mx-auto">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-semibold tracking-tight text-ink">
+            Guardrail Policy Configuration
+          </h2>
+          <p className="text-xs text-secondary mt-0.5">
+            Enforce per-key privacy redaction, prompt-injection policies, and streaming PII reconstruction.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {isDirty && (
+            <span className="font-mono text-[11px] px-2.5 py-1 rounded border border-amber-400/40 bg-amber-400/10 text-amber-400">
+              Unsaved changes
+            </span>
+          )}
+          {saved && !isDirty && (
+            <span className="font-mono text-[11px] px-2.5 py-1 rounded border border-sage/40 bg-sage/10 text-sage">
+              Synced cleanly
+            </span>
+          )}
+        </div>
       </div>
 
-      {error && (
-        <div role="alert" className="bg-rose-950/60 border border-rose-800 text-rose-300 text-xs rounded-xl px-4 py-2.5">
-          {error}
-        </div>
-      )}
+      {error && <AlertBanner message={error} />}
 
-      <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 shadow-xl space-y-6">
-        <div>
-          <label
-            htmlFor="policyKeySelect"
-            className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2"
-          >
-            Select Target Key
-          </label>
-          <select
-            id="policyKeySelect"
-            value={selectedKeyId ?? ''}
-            onChange={(e) => handleKeyChange(Number(e.target.value))}
-            className="w-full bg-gray-950 border border-gray-800 rounded-lg text-sm text-gray-200 px-3 py-2.5"
-          >
-            {keys.map((k) => (
-              <option key={k.id} value={k.id}>
-                {k.name} ({k.key_prefix}...)
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
-          <div className="space-y-2">
+      {/* Target Key Selector */}
+      <Panel>
+        <PanelHeader
+          title="Target Client Key"
+          actions={
+            selectedKey && (
+              <StatusIndicator decision={selectedKey.active ? 'active' : 'revoked'} />
+            )
+          }
+        />
+        <div className="p-5 space-y-3">
+          <div>
             <label
-              htmlFor="piiModeSelect"
-              className="block text-xs font-semibold uppercase tracking-wider text-gray-400"
+              htmlFor="policyKeySelect"
+              className="block text-[11px] font-semibold uppercase tracking-[0.06em] text-secondary mb-1.5"
             >
-              PII Redaction Strategy
+              Select Target Key
             </label>
             <select
-              id="piiModeSelect"
-              value={piiMode}
-              onChange={(e) => setPiiMode(e.target.value)}
-              className="w-full bg-gray-950 border border-gray-800 rounded-lg text-sm text-gray-200 px-3 py-2"
+              id="policyKeySelect"
+              value={selectedKeyId ?? ''}
+              onChange={(e) => handleKeyChange(Number(e.target.value))}
+              className="w-full bg-sunken border border-hairline rounded-md text-sm font-mono text-ink px-3 py-2.5 focus:border-sage focus:outline-none"
             >
-              <option value="mask">Mask ([TYPE_N_SALT])</option>
-              <option value="hash">Cryptographic SHA-256 Hash</option>
-              <option value="block">Block Request on PII Presence</option>
-              <option value="off">Disabled (Warning: Raw PII Upstream)</option>
+              {keys.map((k) => (
+                <option key={k.id} value={k.id}>
+                  {k.name} ({k.key_prefix}...){k.active ? '' : ' [Revoked]'}
+                </option>
+              ))}
             </select>
           </div>
-
-          <div className="space-y-2">
-            <label
-              htmlFor="injectionModeSelect"
-              className="block text-xs font-semibold uppercase tracking-wider text-gray-400"
-            >
-              Injection Defense Policy
-            </label>
-            <select
-              id="injectionModeSelect"
-              value={injectionMode}
-              onChange={(e) => setInjectionMode(e.target.value)}
-              className="w-full bg-gray-950 border border-gray-800 rounded-lg text-sm text-gray-200 px-3 py-2"
-            >
-              <option value="block">Block High Confidence Injections</option>
-              <option value="flag">Flag & Audit Only</option>
-              <option value="off">Disabled</option>
-            </select>
-          </div>
+          {selectedKey && !selectedKey.active && (
+            <p className="text-xs text-danger">
+              This key is revoked. Updating policy will store metadata only and will not reactivate
+              authentication.
+            </p>
+          )}
         </div>
+      </Panel>
 
-        <div className="flex items-center gap-3 pt-2">
-          <input
-            type="checkbox"
-            id="restorePiiCheck"
-            checked={restorePii}
-            onChange={(e) => setRestorePii(e.target.checked)}
-            className="rounded bg-gray-950 border-gray-800 text-emerald-500 focus:ring-emerald-500 w-4 h-4"
+      {/* Group 1 & 2: PII & Injection Controls */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <Panel>
+          <PanelHeader
+            title="Privacy & PII Handling"
+            subtitle="Evaluated before caching and upstream calls"
           />
-          <label htmlFor="restorePiiCheck" className="text-sm text-gray-300">
-            Reconstruct redacted PII values in client streaming output (zero raw PII reaches provider)
-          </label>
-        </div>
+          <div className="p-5 space-y-4">
+            <div>
+              <label
+                htmlFor="piiModeSelect"
+                className="block text-[11px] font-semibold uppercase tracking-[0.06em] text-secondary mb-1.5"
+              >
+                PII Redaction Strategy
+              </label>
+              <select
+                id="piiModeSelect"
+                value={piiMode}
+                onChange={(e) => {
+                  setSaved(false);
+                  setPiiMode(e.target.value);
+                }}
+                className="w-full bg-sunken border border-hairline rounded-md text-xs text-ink px-3 py-2 focus:border-sage focus:outline-none"
+              >
+                <option value="mask">Mask ([TYPE_N_SALT])</option>
+                <option value="hash">Cryptographic SHA-256 Hash</option>
+                <option value="block">Block Request on PII Presence</option>
+                <option value="off">Disabled (Warning: Raw PII Upstream)</option>
+              </select>
+              <p className="text-[11px] text-muted mt-1.5 leading-relaxed">
+                Mask assigns per-request salted placeholders. Block rejects requests immediately with HTTP 400.
+              </p>
+            </div>
 
-        <div className="pt-2 space-y-3">
-          <div className="text-xs font-semibold uppercase tracking-wider text-gray-400">
-            Per-Entity PII Overrides
+            <div className="flex items-start gap-2.5 pt-2 border-t border-hairline">
+              <input
+                type="checkbox"
+                id="restorePiiCheck"
+                checked={restorePii}
+                onChange={(e) => {
+                  setSaved(false);
+                  setRestorePii(e.target.checked);
+                }}
+                className="mt-0.5 rounded bg-sunken border border-hairline-strong accent-sage w-4 h-4 cursor-pointer shrink-0"
+              />
+              <label htmlFor="restorePiiCheck" className="text-xs text-ink leading-relaxed cursor-pointer">
+                Reconstruct redacted PII values in client streaming output (zero raw PII reaches provider)
+              </label>
+            </div>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            {PII_ENTITY_TYPES.map((entityType) => (
-              <div key={entityType} className="bg-gray-950 border border-gray-800 rounded-lg p-2.5 space-y-1">
-                <label
-                  htmlFor={`piiType_${entityType}`}
-                  className="block text-[11px] font-mono uppercase text-gray-400"
-                >
-                  {entityType}
-                </label>
-                <select
-                  id={`piiType_${entityType}`}
-                  value={piiTypeConfig[entityType] ?? 'inherit'}
-                  onChange={(e) => handlePiiTypeChange(entityType, e.target.value)}
-                  className="w-full bg-gray-900 border border-gray-800 rounded text-xs text-gray-200 px-2 py-1"
-                >
-                  <option value="inherit">Inherit ({piiMode})</option>
-                  <option value="mask">mask</option>
-                  <option value="hash">hash</option>
-                  <option value="block">block</option>
-                  <option value="off">off</option>
-                </select>
+        </Panel>
+
+        <Panel>
+          <PanelHeader
+            title="Injection Defense Policy"
+            subtitle="L1 Heuristics + SHA-256 L2 classifier"
+          />
+          <div className="p-5 space-y-4">
+            <div>
+              <label
+                htmlFor="injectionModeSelect"
+                className="block text-[11px] font-semibold uppercase tracking-[0.06em] text-secondary mb-1.5"
+              >
+                Injection Defense Policy
+              </label>
+              <select
+                id="injectionModeSelect"
+                value={injectionMode}
+                onChange={(e) => {
+                  setSaved(false);
+                  setInjectionMode(e.target.value);
+                }}
+                className="w-full bg-sunken border border-hairline rounded-md text-xs text-ink px-3 py-2 focus:border-sage focus:outline-none"
+              >
+                <option value="block">Block High Confidence Injections</option>
+                <option value="flag">Flag & Audit Only</option>
+                <option value="off">Disabled</option>
+              </select>
+              <p className="text-[11px] text-muted mt-1.5 leading-relaxed">
+                Block mode rejects scores &ge; 0.85 with HTTP 400 and flags scores between 0.60 and 0.85.
+              </p>
+            </div>
+
+            {(piiMode === 'off' || injectionMode === 'off' || hasDisabledEntityOverride) && (
+              <div className="flex items-start gap-2 bg-amber-400/10 border border-amber-400/30 rounded-md p-2.5 text-[11px] text-amber-400">
+                <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  Disabling a guardrail or per-entity PII rule weakens protection for traffic using this key and prompts confirmation on save.
+                </span>
               </div>
-            ))}
+            )}
           </div>
+        </Panel>
+      </div>
+
+      {/* Group 3: Per-Entity Overrides */}
+      <Panel>
+        <PanelHeader
+          title="Per-Entity PII Overrides"
+          subtitle="Override global PII redaction strategy for specific entity validators (any 'block' rejects upstream calls)"
+        />
+        <div className="p-5 grid grid-cols-2 sm:grid-cols-3 gap-3">
+          {PII_ENTITY_TYPES.map((entityType) => (
+            <div
+              key={entityType}
+              className="bg-sunken border border-hairline rounded-md p-3 space-y-1.5"
+            >
+              <label
+                htmlFor={`piiType_${entityType}`}
+                className="block text-[11px] font-mono uppercase tracking-wider text-secondary"
+              >
+                {entityType}
+              </label>
+              <select
+                id={`piiType_${entityType}`}
+                value={piiTypeConfig[entityType] ?? 'inherit'}
+                onChange={(e) => handlePiiTypeChange(entityType, e.target.value)}
+                className="w-full bg-surface border border-hairline rounded text-xs font-mono text-ink px-2 py-1.5 focus:border-sage focus:outline-none"
+              >
+                <option value="inherit">Inherit ({piiMode})</option>
+                <option value="mask">mask</option>
+                <option value="hash">hash</option>
+                <option value="block">block</option>
+                <option value="off">off</option>
+              </select>
+            </div>
+          ))}
         </div>
 
-        <div className="pt-4 border-t border-gray-800 flex justify-end">
+        <div className="px-5 py-4 border-t border-hairline flex flex-wrap items-center justify-between gap-3 bg-sunken/40">
           <button
+            type="button"
+            onClick={handleDiscard}
+            disabled={!isDirty || isSaving}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-secondary hover:text-ink disabled:opacity-40 transition-colors"
+          >
+            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+            Discard Changes
+          </button>
+
+          <button
+            type="button"
             onClick={handleSave}
             disabled={isLoading || isSaving || !selectedKeyId || keys.length === 0}
-            className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-sm py-2.5 px-6 rounded-lg transition-colors shadow-lg disabled:opacity-50"
+            className="inline-flex items-center gap-2 bg-sage hover:opacity-90 text-sage-ink font-semibold text-xs py-2.5 px-5 rounded-md transition-opacity disabled:opacity-50"
           >
-            {saved ? <Check className="w-4 h-4" /> : <Save className="w-4 h-4" />}
+            {saved ? (
+              <Check className="w-4 h-4" aria-hidden="true" />
+            ) : (
+              <Save className="w-4 h-4" aria-hidden="true" />
+            )}
             {isSaving ? 'Applying...' : saved ? 'Saved Successfully' : 'Apply Policy Changes'}
           </button>
         </div>
-      </div>
+      </Panel>
     </div>
   );
 };

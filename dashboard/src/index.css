@@ -2,9 +2,76 @@
 @tailwind components;
 @tailwind utilities;
 
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  background-color: #030712;
-  color: #f3f4f6;
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-canvas-rgb: 23 26 24;        /* #171A18 Graphite */
+  --bg-surface-rgb: 32 37 34;       /* #202522 Deep surface */
+  --bg-elevated-rgb: 40 46 42;      /* #282E2A Elevated surface */
+  --bg-sunken-rgb: 18 21 19;        /* #121513 Code & inset fields */
+
+  --text-primary-rgb: 233 231 223;  /* #E9E7DF Warm ivory */
+  --text-secondary-rgb: 165 170 164;/* #A5AAA4 Secondary text */
+  --text-muted-rgb: 142 149 142;    /* #8E958E Muted captions (>=4.7:1 AA on #202522) */
+
+  --border-subtle-rgb: 49 56 52;    /* #313834 Structural hairline */
+  --border-strong-rgb: 66 75 69;    /* #424B45 Focused border */
+
+  --accent-sage-rgb: 168 201 181;   /* #A8C9B5 Sage */
+  --accent-sage-ink-rgb: 23 26 24;  /* #171A18 Ink on solid sage */
+  --accent-copper-rgb: 197 138 98;  /* #C58A62 Copper */
+  --accent-amber-rgb: 216 185 109;  /* #D8B96D Muted amber */
+  --accent-danger-rgb: 217 119 112; /* #D97770 Restrained security red */
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg-canvas-rgb: 244 243 238;     /* #F4F3EE Warm architectural stone */
+  --bg-surface-rgb: 250 249 245;    /* #FAF9F5 Warm paper surface */
+  --bg-elevated-rgb: 255 255 255;   /* #FFFFFF Crisp elevated card */
+  --bg-sunken-rgb: 236 235 228;     /* #ECEBE4 Code & inset fields */
+
+  --text-primary-rgb: 23 26 24;     /* #171A18 Graphite ink */
+  --text-secondary-rgb: 75 83 78;   /* #4B534E Secondary slate-olive */
+  --text-muted-rgb: 101 110 104;    /* #656E68 Muted caption */
+
+  --border-subtle-rgb: 217 216 207; /* #D9D8CF Structural hairline */
+  --border-strong-rgb: 193 192 181; /* #C1C0B5 Strong border */
+
+  --accent-sage-rgb: 47 107 78;     /* #2F6B4E Deep forest sage */
+  --accent-sage-ink-rgb: 250 249 245;/* #FAF9F5 Ivory on solid sage */
+  --accent-copper-rgb: 158 92 52;   /* #9E5C34 Deep copper */
+  --accent-amber-rgb: 143 107 30;   /* #8F6B1E Deep ochre amber */
+  --accent-danger-rgb: 177 65 59;   /* #B1413B Restrained crimson */
+}
+
+@layer base {
+  body {
+    margin: 0;
+    background-color: rgb(var(--bg-canvas-rgb));
+    color: rgb(var(--text-primary-rgb));
+    font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  *:focus-visible {
+    outline: 2px solid rgb(var(--accent-sage-rgb));
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
