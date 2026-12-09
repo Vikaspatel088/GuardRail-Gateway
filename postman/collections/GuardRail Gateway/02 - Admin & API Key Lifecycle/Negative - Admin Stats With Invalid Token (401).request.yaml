@@ -1,0 +1,13 @@
+$kind: http-request
+name: 'Negative - Admin Stats With Invalid Token (401)'
+method: GET
+url: '{{base_url}}/admin/stats'
+order: 1000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer invalid_admin_token_xyz'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Rejects invalid admin token (401)', () => pm.response.to.have.status(401));

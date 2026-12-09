@@ -1,0 +1,4 @@
+$kind: collection
+name: '02 - Admin & API Key Lifecycle'
+description: 'Admin authentication checks, key provisioning, list redaction guarantees, policy patching, and audit endpoints.'
+order: 2000

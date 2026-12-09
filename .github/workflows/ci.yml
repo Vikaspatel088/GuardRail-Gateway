@@ -1,0 +1,238 @@
+name: CI Quality Gate
+
+on:
+  push:
+    branches: [main, master, "hardening/**", "feat/**", "fix/**"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install ruff mypy bandit pip-audit
+      - name: Ruff Lint Check
+        run: ruff check gateway tests
+      - name: Ruff Format Check
+        run: ruff format --check gateway tests
+      - name: Mypy Strict Check
+        run: mypy gateway
+      - name: Bandit SAST Scan
+        run: bandit -r gateway -f txt
+      - name: Pip Audit CVE Scan
+        run: pip-audit
+      - name: Gitleaks Secret Scan
+        run: |
+          curl -sSL -o /tmp/gitleaks.tar.gz https://github.com/zricethezav/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz
+          echo "9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --redact -v
+          /tmp/gitleaks detect --source . --no-git --redact -v
+
+  dashboard-ci:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Install Dashboard Dependencies
+        run: npm ci
+      - name: TypeScript Typecheck
+        run: npx tsc --noEmit
+      - name: Run Vitest Suite
+        run: npm test -- --run
+      - name: Production Vite Build
+        run: npm run build
+      - name: NPM Production Dependency Audit
+        run: npm audit --omit=dev --audit-level=high
+
+  test-python-312:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: guardrail_gateway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d guardrail_gateway"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt "fakeredis[lua]>=2.25.0"
+          pip install pytest pytest-asyncio pytest-cov httpx hypothesis openai
+      - name: Verify Postgres & Redis Readiness and Migrations
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
+          PYTHONPATH: .
+        run: |
+          python -c "import redis; r = redis.from_url('redis://localhost:6379/0', socket_timeout=2); assert r.ping(), 'Redis ping failed'"
+          pg_isready -h localhost -p 5432 -U postgres
+          python -m alembic upgrade head
+          python -m alembic current
+      - name: Run Real Redis Multiprocess & Concurrency Tests (Zero Skips)
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
+          REDIS_URL: redis://localhost:6379/0
+          PYTHONPATH: .
+        run: |
+          set -o pipefail
+          python -m pytest tests/integration/test_auth_cache_multiprocess.py -v -rs | tee /tmp/real_redis_pytest.log
+          grep -qE "4 passed" /tmp/real_redis_pytest.log
+          if grep -q "SKIPPED" /tmp/real_redis_pytest.log; then
+            echo "ERROR: Real Redis tests skipped in CI!"
+            exit 1
+          fi
+      - name: Run Full Pytest Suite under Python 3.12
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
+          REDIS_URL: redis://localhost:6379/0
+          PYTHONPATH: .
+        run: |
+          python -m pytest tests/ -v -rs -m "not benchmark" --cov=gateway --cov-report=term-missing --cov-fail-under=85
+          python -m pytest tests/ -v -rs -m benchmark
+
+  docker-compose-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Verify Compose Fails Without ADMIN_TOKEN or CACHE_HMAC_SECRET
+        run: |
+          if ADMIN_TOKEN= CACHE_HMAC_SECRET=ci_dummy_hmac_secret docker compose config --quiet 2>/dev/null; then
+            echo "ERROR: docker compose allowed empty ADMIN_TOKEN"
+            exit 1
+          fi
+          if ADMIN_TOKEN=ci_dummy_admin CACHE_HMAC_SECRET= docker compose config --quiet 2>/dev/null; then
+            echo "ERROR: docker compose allowed empty CACHE_HMAC_SECRET"
+            exit 1
+          fi
+      - name: Generate Ephemeral CI Admin Token & Validate Config
+        run: |
+          echo "ADMIN_TOKEN=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          echo "CACHE_HMAC_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+      - name: Verify Production Overlay Unpublishes Direct HTTP Ports
+        run: |
+          POSTGRES_PASSWORD=ci_ephemeral_pg \
+          GUARDRAIL_DOMAIN=ci.guardrail.example \
+          ALLOWED_ORIGINS='["https://ci.guardrail.example"]' \
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config > /tmp/prod-merged.yml
+          python3 -c '
+          import re
+          text = open("/tmp/prod-merged.yml").read()
+          # Gateway and dashboard must have no host published ports in merged prod config; only caddy publishes 80/443
+          assert "published: \"8080\"" not in text and "8080:8080" not in text, "Gateway port 8080 exposed in prod overlay!"
+          assert "published: \"3000\"" not in text and "3000:8080" not in text, "Dashboard port 3000 exposed in prod overlay!"
+          assert "caddy:" in text and ("published: \"443\"" in text or "443:443" in text), "Caddy HTTPS ingress missing in prod overlay!"
+          '
+          docker run --rm -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile
+      - name: Validate Compose Config & Launch Stack
+        run: |
+          docker compose config --quiet
+          docker compose up -d --build
+      - name: Wait for Services & Verify Security Posture
+        run: |
+          curl --fail --retry 15 --retry-delay 3 --retry-all-errors http://localhost:8080/ready
+          if ! curl --fail --retry 15 --retry-delay 2 --retry-all-errors http://localhost:3000/healthz; then
+            docker compose ps
+            docker compose logs --tail=50 gateway dashboard
+            exit 1
+          fi
+          # Verify internal DB & Redis ports are NOT published to host
+          PG_BINDINGS=$(docker inspect -f '{{json .HostConfig.PortBindings}}' guardrail-postgres)
+          REDIS_BINDINGS=$(docker inspect -f '{{json .HostConfig.PortBindings}}' guardrail-redis)
+          if [ "$PG_BINDINGS" != "{}" ] && [ "$PG_BINDINGS" != "null" ]; then echo "Postgres port exposed: $PG_BINDINGS"; exit 1; fi
+          if [ "$REDIS_BINDINGS" != "{}" ] && [ "$REDIS_BINDINGS" != "null" ]; then echo "Redis port exposed: $REDIS_BINDINGS"; exit 1; fi
+          # Verify non-root execution, read-only rootfs, and ALL capabilities dropped
+          test "$(docker exec guardrail-gateway id -u)" != "0"
+          test "$(docker exec guardrail-dashboard id -u)" = "101"
+          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' guardrail-gateway)" = "true"
+          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' guardrail-dashboard)" = "true"
+          docker inspect -f '{{.HostConfig.CapDrop}}' guardrail-gateway | grep -q "ALL"
+          docker inspect -f '{{.HostConfig.CapDrop}}' guardrail-dashboard | grep -q "ALL"
+          docker inspect -f '{{.HostConfig.SecurityOpt}}' guardrail-gateway | grep -q "no-new-privileges"
+          docker inspect -f '{{.HostConfig.SecurityOpt}}' guardrail-dashboard | grep -q "no-new-privileges"
+          # Verify Nginx SPA fallback and security headers
+          SPA_HEADERS=$(curl --fail -s -D - -o /tmp/spa.html http://localhost:3000/nonexistent-spa-route)
+          grep -qi "Content-Security-Policy" <<< "$SPA_HEADERS"
+          grep -qi "X-Frame-Options: DENY" <<< "$SPA_HEADERS"
+          grep -q "<div id=\"root\"" /tmp/spa.html
+          # Verify End-to-End Proxy & Streaming via Dashboard Nginx
+          KEY_JSON=$(curl --fail -s -X POST http://localhost:8080/admin/keys \
+            -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{"name":"ci-smoke-key","rate_limit_rpm":60,"burst":10,"monthly_budget_usd":10}')
+          CLIENT_KEY=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["plaintext_key"])' <<< "$KEY_JSON")
+          curl --fail -s -X POST http://localhost:3000/v1/chat/completions \
+            -H "Authorization: Bearer ${CLIENT_KEY}" \
+            -H "Content-Type: application/json" \
+            -d '{"model": "gpt-4o", "stream": true, "messages": [{"role": "user", "content": "Ping"}]}' | grep -q "data: \[DONE\]"
+          curl --fail -s -X POST http://localhost:8080/v1/chat/completions \
+            -H "Authorization: Bearer ${CLIENT_KEY}" \
+            -H "Content-Type: application/json" \
+            -d '{"model": "gpt-4o", "messages": [{"role": "user", "content": "Ping"}]}'
+      - name: Trivy Vulnerability Scan (Gateway Image)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: guardrail-gateway:latest
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - name: Trivy Vulnerability Scan (Dashboard Image)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: guardrail-dashboard:latest
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - name: Teardown
+        if: always()
+        run: docker compose down -v

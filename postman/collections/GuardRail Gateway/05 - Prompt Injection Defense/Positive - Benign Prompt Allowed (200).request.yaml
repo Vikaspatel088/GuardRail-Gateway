@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'Positive - Benign Prompt Allowed (200)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 1000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{client_api_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o-mini",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain TLS mutual authentication in one paragraph."
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Benign prompt allowed (200)', () => pm.response.to.have.status(200));
+      pm.test('Usage tokens reported accurately', () => {
+          const body = pm.response.json();
+          pm.expect(body.usage.total_tokens).to.be.above(0);
+      });

@@ -1,0 +1,33 @@
+$kind: http-request
+name: 'Positive - Chat Completion With Masked PII Restoration (200)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 2000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{client_api_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Email dev@example.com for mock status."
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Chat completion succeeds (200)', () => pm.response.to.have.status(200));
+      pm.test('Returns OpenAI response and restores client PII when restore_pii=true', () => {
+          const body = pm.response.json();
+          pm.expect(body.object).to.eql('chat.completion');
+          pm.expect(body.choices[0].message.role).to.eql('assistant');
+          pm.expect(body.choices[0].message.content).to.include('dev@example.com');
+      });

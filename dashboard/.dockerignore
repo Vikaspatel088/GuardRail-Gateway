@@ -1,0 +1,21 @@
+# Dependencies & build output (rebuilt cleanly inside builder stage)
+node_modules
+dist
+
+# Secrets & environment files
+.env
+.env.*
+
+# Version control & editor artifacts
+.git
+.gitignore
+.vscode
+.idea
+
+# Test & debug artifacts
+coverage
+.vitest
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

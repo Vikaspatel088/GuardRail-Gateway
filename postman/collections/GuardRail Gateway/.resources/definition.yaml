@@ -1,0 +1,9 @@
+$kind: collection
+name: GuardRail Gateway
+description: |-
+  OpenAI-compatible LLM security gateway verification suite covering authentication,
+  API key lifecycle, PII redaction & blocking, prompt injection defense, atomic
+  Redis rate limiting, OpenAI error envelopes, and SSE streaming.
+variables:
+  - key: base_url
+    value: 'http://127.0.0.1:8080'

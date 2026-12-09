@@ -1,0 +1,43 @@
+$kind: http-request
+name: 'Positive & Boundary - PII Validators (Aadhaar Verhoeff, PAN, Luhn, Phone)'
+method: POST
+url: '{{base_url}}/admin/dry-run'
+order: 1000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Valid: aadhaar 2345 6789 0124, pan ABCPE1234F, card 4000 0011 2233 4451, phone +91 9876543210. Invalid: badAadhaar 2345 6789 0125, badPan ABCZE1234F, badCard 4000 0011 2233 4452, ID 19876543210."
+        }
+      ],
+      "pii_mode": "mask",
+      "injection_mode": "block"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Dry-run returns 200 OK', () => pm.response.to.have.status(200));
+      pm.test('Masks valid Verhoeff/PAN/Luhn/Phone only and preserves invalid checksums/boundaries', () => {
+          const body = pm.response.json();
+          const out = body.redacted_messages[0].content;
+          pm.expect(body.pii_detected_counts.aadhaar).to.eql(1);
+          pm.expect(body.pii_detected_counts.pan).to.eql(1);
+          pm.expect(body.pii_detected_counts.credit_card).to.eql(1);
+          pm.expect(body.pii_detected_counts.phone).to.eql(1);
+          pm.expect(out).to.not.include('2345 6789 0124');
+          pm.expect(out).to.not.include('ABCPE1234F');
+          pm.expect(out).to.not.include('4000 0011 2233 4451');
+          pm.expect(out).to.include('2345 6789 0125');
+          pm.expect(out).to.include('ABCZE1234F');
+          pm.expect(out).to.include('4000 0011 2233 4452');
+          pm.expect(out).to.include('ID 19876543210');
+      });

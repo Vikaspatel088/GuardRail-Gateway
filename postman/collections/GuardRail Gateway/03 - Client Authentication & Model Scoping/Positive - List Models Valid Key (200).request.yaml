@@ -1,0 +1,20 @@
+$kind: http-request
+name: 'Positive - List Models Valid Key (200)'
+method: GET
+url: '{{base_url}}/v1/models'
+order: 4000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{client_api_key}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Status 200 OK', () => pm.response.to.have.status(200));
+      pm.test('Returns OpenAI model list object', () => {
+          const body = pm.response.json();
+          pm.expect(body.object).to.eql('list');
+          const ids = body.data.map((m) => m.id);
+          pm.expect(ids).to.include('gpt-4o');
+          pm.expect(ids).to.include('mock-llm');
+      });

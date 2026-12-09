@@ -1,0 +1,32 @@
+$kind: http-request
+name: 'Negative - Rate Limit Exceeded Request 3 of 2 (429)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 4000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{tight_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Rate token 3"
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Third rapid request rejected with 429', () => pm.response.to.have.status(429));
+      pm.test('Includes Retry-After header and rate_limit_exceeded code', () => {
+          pm.response.to.have.header('Retry-After');
+          const err = pm.response.json().error;
+          pm.expect(err.code).to.eql('rate_limit_exceeded');
+      });

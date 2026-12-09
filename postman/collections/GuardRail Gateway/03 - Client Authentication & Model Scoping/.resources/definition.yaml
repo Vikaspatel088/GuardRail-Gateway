@@ -1,0 +1,4 @@
+$kind: collection
+name: '03 - Client Authentication & Model Scoping'
+description: 'OpenAI-compatible /v1/models and model allow-list enforcement.'
+order: 3000

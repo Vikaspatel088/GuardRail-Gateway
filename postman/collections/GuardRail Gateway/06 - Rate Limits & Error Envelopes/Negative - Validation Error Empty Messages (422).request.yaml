@@ -1,0 +1,27 @@
+$kind: http-request
+name: 'Negative - Validation Error Empty Messages (422)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 5000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{client_api_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o",
+      "messages": []
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Validation failure returns 422', () => pm.response.to.have.status(422));
+      pm.test('Validation response conforms to OpenAI error envelope', () => {
+          const err = pm.response.json().error;
+          pm.expect(err.type).to.eql('invalid_request_error');
+          pm.expect(err.code).to.eql('validation_error');
+      });

@@ -1,0 +1,16 @@
+$kind: http-request
+name: 'GET Service Index'
+method: GET
+url: '{{base_url}}/'
+order: 1000
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Status 200 OK', () => pm.response.to.have.status(200));
+      pm.test('Returns GuardRail Gateway index', () => {
+          const body = pm.response.json();
+          pm.expect(body.service).to.eql('GuardRail Gateway');
+          pm.expect(body.endpoints).to.be.an('object');
+          pm.expect(body.endpoints.health).to.eql('/health');
+      });

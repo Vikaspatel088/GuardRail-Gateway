@@ -1,0 +1,35 @@
+$kind: http-request
+name: 'Positive - Cache Miss on Tenant A First Request (200)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 5000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{tenant_a_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o",
+      "temperature": 0.0,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Cache {{cache_nonce}} tenant-cache@example.com"
+        }
+      ]
+    }
+scripts:
+  - type: beforeRequest
+    language: text/javascript
+    code: |-
+      pm.environment.set('cache_nonce', String(Date.now()));
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Tenant A first request returns 200 cache MISS', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.headers.get('X-Cache-Lookup')).to.not.eql('HIT');
+      });

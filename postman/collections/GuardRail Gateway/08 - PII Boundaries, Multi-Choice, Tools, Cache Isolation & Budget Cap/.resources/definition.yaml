@@ -1,0 +1,4 @@
+$kind: collection
+name: '08 - PII Boundaries, Multi-Choice, Tools, Cache Isolation & Budget Cap'
+description: 'Tests Verhoeff/Luhn/PAN checksum boundaries, tool-call argument scanning, multi-choice streaming, cross-tenant cache isolation, monthly budget hard stop, and audit privacy.'
+order: 8000

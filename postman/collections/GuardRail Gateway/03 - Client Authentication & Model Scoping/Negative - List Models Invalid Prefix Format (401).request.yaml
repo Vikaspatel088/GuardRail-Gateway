@@ -1,0 +1,16 @@
+$kind: http-request
+name: 'Negative - List Models Invalid Prefix Format (401)'
+method: GET
+url: '{{base_url}}/v1/models'
+order: 3000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer sk-wrong-prefix-token'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Rejects key without gr_live_ prefix (401)', () => pm.response.to.have.status(401));
+      pm.test('Returns invalid_api_key_format code', () => {
+          pm.expect(pm.response.json().error.code).to.eql('invalid_api_key_format');
+      });

@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'Setup - Create Micro-Budget Key ($0.0001) (201)'
+method: POST
+url: '{{base_url}}/admin/keys'
+order: 9000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "name": "Postman Micro Budget Key",
+      "rate_limit_rpm": 120,
+      "burst": 20,
+      "monthly_budget_usd": 0.0001,
+      "allowed_models": [
+        "gpt-4o"
+      ],
+      "pii_mode": "mask",
+      "injection_mode": "block"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Micro-budget key created (201)', () => pm.response.to.have.status(201));
+      pm.environment.set('budget_key', pm.response.json().plaintext_key);
+      pm.environment.set('budget_key_id', String(pm.response.json().id));

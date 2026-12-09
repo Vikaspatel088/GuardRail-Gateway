@@ -1,0 +1,20 @@
+# Production TLS Reverse Proxy for GuardRail Gateway
+# Set GUARDRAIL_DOMAIN in your deployment environment (e.g., gateway.example.com).
+
+{$GUARDRAIL_DOMAIN:localhost} {
+	encode gzip zstd
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Route all traffic through the Nginx dashboard container, which serves static SPA assets
+	# and proxies /v1/* and /admin/* with streaming/SSE buffering disabled.
+	reverse_proxy dashboard:8080 {
+		flush_interval -1
+	}
+}

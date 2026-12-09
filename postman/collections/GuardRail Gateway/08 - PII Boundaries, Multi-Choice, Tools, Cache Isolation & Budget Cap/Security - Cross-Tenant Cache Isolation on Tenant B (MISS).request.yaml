@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'Security - Cross-Tenant Cache Isolation on Tenant B (MISS)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 7000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{tenant_b_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o",
+      "temperature": 0.0,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Cache {{cache_nonce}} tenant-cache@example.com"
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Tenant B identical prompt MUST NOT hit Tenant A cache', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.headers.get('X-Cache-Lookup')).to.not.eql('HIT');
+      });

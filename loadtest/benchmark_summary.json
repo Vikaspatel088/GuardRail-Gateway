@@ -1,0 +1,142 @@
+{
+  "timestamp": "2026-11-29T12:51:08.493872+00:00",
+  "environment": {
+    "redis": "fakeredis (single worker, indicative only)",
+    "mock_latency_ms": 50.0,
+    "note": "Reported per user requirement: concurrency 1 headline, single worker fakeredis"
+  },
+  "concurrency_1_headline": [
+    {
+      "name": "Plain non-streaming",
+      "concurrency": 1,
+      "requests": 200,
+      "rps": 11.8,
+      "total_p50": 85.88,
+      "total_p95": 96.67,
+      "total_p99": 100.61,
+      "overhead_p50": 35.88,
+      "overhead_p95": 46.67,
+      "overhead_p99": 50.61,
+      "errors": 0
+    },
+    {
+      "name": "Streaming (SSE)",
+      "concurrency": 1,
+      "requests": 200,
+      "rps": 3.5,
+      "total_p50": 286.71,
+      "total_p95": 308.37,
+      "total_p99": 316.07,
+      "overhead_p50": 236.71,
+      "overhead_p95": 258.37,
+      "overhead_p99": 266.07,
+      "errors": 0
+    },
+    {
+      "name": "Cache Hit",
+      "concurrency": 1,
+      "requests": 200,
+      "rps": 11.7,
+      "total_p50": 86.02,
+      "total_p95": 98.34,
+      "total_p99": 101.0,
+      "overhead_p50": 86.02,
+      "overhead_p95": 98.34,
+      "overhead_p99": 101.0,
+      "errors": 0
+    },
+    {
+      "name": "PII-heavy",
+      "concurrency": 1,
+      "requests": 200,
+      "rps": 11.8,
+      "total_p50": 83.48,
+      "total_p95": 99.52,
+      "total_p99": 113.41,
+      "overhead_p50": 33.48,
+      "overhead_p95": 49.52,
+      "overhead_p99": 63.41,
+      "errors": 0
+    },
+    {
+      "name": "Injection-blocked",
+      "concurrency": 1,
+      "requests": 200,
+      "rps": 135.7,
+      "total_p50": 6.48,
+      "total_p95": 12.79,
+      "total_p99": 14.53,
+      "overhead_p50": 6.48,
+      "overhead_p95": 12.79,
+      "overhead_p99": 14.53,
+      "errors": 0
+    },
+    {
+      "name": "Rate-limited (429)",
+      "concurrency": 1,
+      "requests": 200,
+      "rps": 364.6,
+      "total_p50": 2.45,
+      "total_p95": 4.6,
+      "total_p99": 6.17,
+      "overhead_p50": 2.45,
+      "overhead_p95": 4.6,
+      "overhead_p99": 6.17,
+      "errors": 0
+    }
+  ],
+  "concurrency_scaling": [
+    {
+      "name": "Concurrency 1",
+      "concurrency": 1,
+      "requests": 200,
+      "rps": 12.4,
+      "total_p50": 81.03,
+      "total_p95": 91.51,
+      "total_p99": 97.33,
+      "overhead_p50": 31.03,
+      "overhead_p95": 41.51,
+      "overhead_p99": 47.33,
+      "errors": 0
+    },
+    {
+      "name": "Concurrency 5",
+      "concurrency": 5,
+      "requests": 500,
+      "rps": 52.3,
+      "total_p50": 93.1,
+      "total_p95": 118.53,
+      "total_p99": 137.34,
+      "overhead_p50": 43.1,
+      "overhead_p95": 68.53,
+      "overhead_p99": 87.34,
+      "errors": 0
+    },
+    {
+      "name": "Concurrency 15",
+      "concurrency": 15,
+      "requests": 500,
+      "rps": 91.2,
+      "total_p50": 147.95,
+      "total_p95": 237.67,
+      "total_p99": 350.11,
+      "overhead_p50": 97.95,
+      "overhead_p95": 187.67,
+      "overhead_p99": 300.11,
+      "errors": 0
+    },
+    {
+      "name": "Concurrency 50",
+      "concurrency": 50,
+      "requests": 500,
+      "rps": 95.8,
+      "total_p50": 358.53,
+      "total_p95": 1353.84,
+      "total_p99": 2525.86,
+      "overhead_p50": 308.53,
+      "overhead_p95": 1303.84,
+      "overhead_p99": 2475.86,
+      "errors": 0
+    }
+  ]
+}

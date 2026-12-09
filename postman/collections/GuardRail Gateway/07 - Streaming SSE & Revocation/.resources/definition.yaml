@@ -1,0 +1,4 @@
+$kind: collection
+name: '07 - Streaming SSE & Revocation'
+description: 'Verifies OpenAI SSE stream format, PII restoration in streams, immediate key revocation, and test key cleanup.'
+order: 7000

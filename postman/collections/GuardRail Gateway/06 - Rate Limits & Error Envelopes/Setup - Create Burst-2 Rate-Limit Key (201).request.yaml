@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'Setup - Create Burst-2 Rate-Limit Key (201)'
+method: POST
+url: '{{base_url}}/admin/keys'
+order: 1000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "name": "Postman Burst-2 Rate Limit Key",
+      "rate_limit_rpm": 60,
+      "burst": 2,
+      "monthly_budget_usd": 10.0,
+      "allowed_models": [
+        "gpt-4o"
+      ],
+      "pii_mode": "mask",
+      "injection_mode": "block"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Created tight burst key (201)', () => pm.response.to.have.status(201));
+      pm.environment.set('tight_key', pm.response.json().plaintext_key);
+      pm.environment.set('tight_key_id', String(pm.response.json().id));

@@ -1,0 +1,4 @@
+$kind: collection
+name: '06 - Rate Limits & Error Envelopes'
+description: 'Validates atomic Redis token-bucket bursting (HTTP 429 + Retry-After), schema 422 errors, and token limits (400).'
+order: 6000

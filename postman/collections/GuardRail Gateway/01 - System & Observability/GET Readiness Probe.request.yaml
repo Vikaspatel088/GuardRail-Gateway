@@ -1,0 +1,16 @@
+$kind: http-request
+name: 'GET Readiness Probe'
+method: GET
+url: '{{base_url}}/ready'
+order: 3000
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Status 200 Ready', () => pm.response.to.have.status(200));
+      pm.test('Database and Redis dependencies are connected', () => {
+          const body = pm.response.json();
+          pm.expect(body.status).to.eql('ready');
+          pm.expect(body.dependencies.database).to.eql('connected');
+          pm.expect(body.dependencies.redis).to.eql('connected');
+      });

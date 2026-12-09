@@ -1,0 +1,30 @@
+name: Local Dev
+values:
+  - key: base_url
+    value: 'http://127.0.0.1:8080'
+    enabled: true
+    type: default
+    description: Local FastAPI gateway base URL
+  - key: admin_token
+    value: ''
+    enabled: true
+    type: secret
+    description: Ephemeral dev ADMIN_TOKEN injected at runtime (never commit secrets)
+  - key: client_api_key
+    value: ''
+    enabled: true
+    type: secret
+    description: Provisioned dynamically during suite run
+  - key: tight_key
+    value: ''
+    enabled: true
+    type: secret
+    description: Ephemeral burst=2 client key created during rate-limit test
+  - key: main_key_id
+    value: ''
+    enabled: true
+    type: default
+  - key: tight_key_id
+    value: ''
+    enabled: true
+    type: default

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="GuardRail Gateway banner">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#171A18"/>
+      <stop offset="65%" stop-color="#202522"/>
+      <stop offset="100%" stop-color="#282E2A"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="320" rx="14" fill="url(#bg)"/>
+  <rect x="1.5" y="1.5" width="1197" height="317" rx="13" fill="none" stroke="#313834" stroke-width="2"/>
+
+  <!-- Shield Emblem -->
+  <g transform="translate(76, 86)">
+    <rect x="0" y="0" width="144" height="144" rx="20" fill="#202522" stroke="#424B45" stroke-width="2"/>
+    <path d="M72 24 L114 42 V76 C114 103 95 123 72 132 C49 123 30 103 30 76 V42 Z" fill="#A8C9B5" fill-opacity="0.14" stroke="#A8C9B5" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M54 77 L67 90 L93 62" fill="none" stroke="#A8C9B5" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Wordmark & Tagline -->
+  <text x="256" y="128" fill="#E9E7DF" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="48" font-weight="700" letter-spacing="-0.5">GuardRail Gateway</text>
+  <text x="256" y="168" fill="#A5AAA4" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="20" font-weight="400">OpenAI-compatible LLM security proxy with deterministic PII redaction,</text>
+  <text x="256" y="196" fill="#A5AAA4" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="20" font-weight="400">layered prompt-injection defenses, Redis rate/budget controls &amp; live telemetry.</text>
+
+  <!-- Capability Badges -->
+  <g transform="translate(256, 226)" font-family="JetBrains Mono, Consolas, ui-monospace, monospace" font-size="13" font-weight="600">
+    <rect x="0" y="0" width="150" height="32" rx="6" fill="#A8C9B5" fill-opacity="0.14" stroke="#A8C9B5" stroke-opacity="0.45"/>
+    <text x="75" y="21" text-anchor="middle" fill="#A8C9B5">PII Redaction</text>
+
+    <rect x="164" y="0" width="176" height="32" rx="6" fill="#D97770" fill-opacity="0.14" stroke="#D97770" stroke-opacity="0.45"/>
+    <text x="252" y="21" text-anchor="middle" fill="#D97770">Injection Defense</text>
+
+    <rect x="354" y="0" width="194" height="32" rx="6" fill="#C58A62" fill-opacity="0.14" stroke="#C58A62" stroke-opacity="0.45"/>
+    <text x="451" y="21" text-anchor="middle" fill="#C58A62">Redis Rate &amp; Budget</text>
+
+    <rect x="562" y="0" width="186" height="32" rx="6" fill="#282E2A" stroke="#424B45"/>
+    <text x="655" y="21" text-anchor="middle" fill="#E9E7DF">Tenant Cache + SSE</text>
+  </g>
+</svg>
