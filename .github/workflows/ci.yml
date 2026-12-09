@@ -185,8 +185,10 @@ jobs:
             exit 1
           fi
           # Verify internal DB & Redis ports are NOT published to host
-          if [ -n "$(docker compose port postgres 5432 2>/dev/null)" ]; then echo "Postgres port exposed!"; exit 1; fi
-          if [ -n "$(docker compose port redis 6379 2>/dev/null)" ]; then echo "Redis port exposed!"; exit 1; fi
+          PG_BINDINGS=$(docker inspect -f '{{json .HostConfig.PortBindings}}' guardrail-postgres)
+          REDIS_BINDINGS=$(docker inspect -f '{{json .HostConfig.PortBindings}}' guardrail-redis)
+          if [ "$PG_BINDINGS" != "{}" ] && [ "$PG_BINDINGS" != "null" ]; then echo "Postgres port exposed: $PG_BINDINGS"; exit 1; fi
+          if [ "$REDIS_BINDINGS" != "{}" ] && [ "$REDIS_BINDINGS" != "null" ]; then echo "Redis port exposed: $REDIS_BINDINGS"; exit 1; fi
           # Verify non-root execution, read-only rootfs, and ALL capabilities dropped
           test "$(docker exec guardrail-gateway id -u)" != "0"
           test "$(docker exec guardrail-dashboard id -u)" = "101"
