@@ -1,5 +1,8 @@
 # Production Load Testing & Benchmark Results
 
+> **Indicative / Estimated Only (Pre-Hardening Single-Worker ASGI + Fakeredis Baseline)**
+> Results below were driven on 2026-11-29 over in-process `httpx.ASGITransport` (not live multi-worker `uvicorn` + real Redis 7) and subtracted a constant `50.0 ms` mock delay rather than calling the mock directly at the same concurrency. Not yet re-run against Docker/Redis 7; treat these throughput and latency numbers as historical single-worker estimates only.
+
 **Date**: 2026-11-29  
 **Configuration Label**: `fakeredis, single worker, indicative only`  
 *(Multi-worker Redis numbers stay pending until a real Redis 7 daemon is available in CI / Docker / Linux)*  
@@ -34,6 +37,7 @@
 
 ## 3. Concurrency Overhead Scaling (Plain Non-Streaming)
 
+*Note: Concurrency 1 here (`31.03 ms` overhead p50 / `81.03 ms` total p50) was measured in a separate 200-request sweep immediately following Section 2 (`35.88 ms` overhead p50 / `85.88 ms` total p50) inside `loadtest/benchmark_headline.py`, reflecting ~5 ms single-worker Windows asyncio scheduling variance.*
 *Tested across 1, 5, 15, and 50 concurrent requests against 50.0ms upstream mock.*
 
 | Concurrency | Requests | Total p50 | Overhead p50 | Overhead p95 | Throughput (RPS) | Observation |

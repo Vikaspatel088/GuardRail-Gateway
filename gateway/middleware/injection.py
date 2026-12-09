@@ -55,9 +55,8 @@ class InjectionDefenseEngine:
                 self.classifier = TFIDFLogisticClassifier()
             except Exception as e:
                 logger.error("Failed to initialize L2 injection classifier: %s", e, exc_info=True)
-                if settings.gateway_env == "production":
-                    # Fail closed in production if weights are tampered
-                    raise
+                # Always fail closed when classifier is enabled but artifact integrity fails
+                raise
 
     def evaluate_text(
         self,
@@ -115,8 +114,10 @@ class InjectionDefenseEngine:
         effective_flag_thresh = (
             threshold if threshold is not None else settings.classifier_threshold
         )
-        # Stricter blocking threshold on L2 classifier (e.g. 0.85) to avoid false blocks on benign prompts
-        effective_block_thresh = block_threshold if block_threshold is not None else 0.85
+        # Stricter blocking threshold on L2 classifier from single source of truth in config
+        effective_block_thresh = (
+            block_threshold if block_threshold is not None else settings.classifier_threshold_block
+        )
 
         if self.classifier is not None:
             for cand in candidates:
@@ -227,6 +228,8 @@ class InjectionDefenseEngine:
             final_decision: Literal["block", "flag", "allow"]
             if highest_result.decision == "block":
                 final_decision = "block" if injection_mode == "block" else "flag"
+            elif highest_result.decision == "flag":
+                final_decision = "flag"
             else:
                 final_decision = "allow"
 
@@ -240,3 +243,21 @@ class InjectionDefenseEngine:
             )
 
         return LayeredInjectionResult(score=0.0, decision="allow")
+
+
+_cached_engine_key: tuple[bool, str, str] | None = None
+_cached_engine: InjectionDefenseEngine | None = None
+
+
+def get_injection_engine() -> InjectionDefenseEngine:
+    """Return a shared, startup-initialized InjectionDefenseEngine keyed by active config."""
+    global _cached_engine_key, _cached_engine
+    cfg_key = (
+        settings.classifier_enabled,
+        settings.classifier_weights_path,
+        settings.classifier_weights_sha256,
+    )
+    if _cached_engine is None or _cached_engine_key != cfg_key:
+        _cached_engine = InjectionDefenseEngine()
+        _cached_engine_key = cfg_key
+    return _cached_engine

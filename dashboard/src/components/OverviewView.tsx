@@ -1,35 +1,52 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
-import { GatewayStats, ApiKeyItem } from '../types';
-import { DollarSign, Activity, Zap, ShieldAlert } from 'lucide-react';
+import { GatewayStatsResponse, ApiKeyItem } from '../types';
+import { DollarSign, Activity, Zap, ShieldAlert, RefreshCw } from 'lucide-react';
 
 export const OverviewView: React.FC = () => {
   const { adminToken } = useAuth();
-  const [stats, setStats] = useState<GatewayStats | null>(null);
+  const [stats, setStats] = useState<GatewayStatsResponse | null>(null);
   const [keys, setKeys] = useState<ApiKeyItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadData = useCallback(async () => {
+    if (!adminToken) return;
+    try {
+      const [statsResp, keysResp] = await Promise.all([
+        fetch('/admin/stats', { headers: { Authorization: `Bearer ${adminToken}` } }),
+        fetch('/admin/keys', { headers: { Authorization: `Bearer ${adminToken}` } }),
+      ]);
+
+      if (!statsResp.ok) {
+        setError(`Failed to load gateway stats (HTTP ${statsResp.status}).`);
+      } else {
+        const statsData: GatewayStatsResponse = await statsResp.json();
+        if (statsData && typeof statsData.total_requests === 'number') {
+          setStats(statsData);
+        }
+        setError(null);
+      }
+
+      if (keysResp.ok) {
+        const keysData: ApiKeyItem[] = await keysResp.json();
+        if (Array.isArray(keysData)) {
+          setKeys(keysData);
+        }
+      }
+    } catch {
+      setError('Unable to reach gateway admin API.');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [adminToken]);
 
   useEffect(() => {
     if (!adminToken) return;
-
-    const loadData = async () => {
-      try {
-        const [statsResp, keysResp] = await Promise.all([
-          fetch('/admin/stats', { headers: { Authorization: `Bearer ${adminToken}` } }),
-          fetch('/admin/keys', { headers: { Authorization: `Bearer ${adminToken}` } }),
-        ]);
-
-        if (statsResp.ok) setStats(await statsResp.json());
-        if (keysResp.ok) setKeys(await keysResp.json());
-      } finally {
-        setIsLoading(false);
-      }
-    };
-
     loadData();
     const interval = setInterval(loadData, 5000);
     return () => clearInterval(interval);
-  }, [adminToken]);
+  }, [adminToken, loadData]);
 
   if (isLoading) {
     return (
@@ -41,8 +58,27 @@ export const OverviewView: React.FC = () => {
     );
   }
 
+  const spendByKeyId = new Map<number, number>(
+    (stats?.key_stats ?? []).map((ks) => [ks.id, ks.monthly_spend_usd ?? 0])
+  );
+
   return (
     <div className="space-y-6">
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center justify-between bg-rose-950/60 border border-rose-800 rounded-xl px-4 py-3 text-xs text-rose-300"
+        >
+          <span>{error}</span>
+          <button
+            onClick={loadData}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-rose-900/70 hover:bg-rose-800 text-rose-100"
+          >
+            <RefreshCw className="w-3 h-3" /> Retry
+          </button>
+        </div>
+      )}
+
       {/* Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-gray-900 border border-gray-800 p-5 rounded-xl shadow-lg">
@@ -62,9 +98,9 @@ export const OverviewView: React.FC = () => {
             <ShieldAlert className="w-5 h-5 text-rose-400" />
           </div>
           <div className="mt-3 text-2xl font-bold text-rose-400 font-mono">
-            {stats ? `${(stats.blocked_requests / Math.max(1, stats.total_requests) * 100).toFixed(1)}%` : '0.0%'}
+            {`${(stats?.blocked_rate ?? 0).toFixed(1)}%`}
           </div>
-          <span className="text-xs text-gray-500 mt-1 block">{stats?.blocked_requests ?? 0} injections blocked</span>
+          <span className="text-xs text-gray-500 mt-1 block">{stats?.blocked_requests ?? 0} requests blocked</span>
         </div>
 
         <div className="bg-gray-900 border border-gray-800 p-5 rounded-xl shadow-lg">
@@ -73,9 +109,11 @@ export const OverviewView: React.FC = () => {
             <DollarSign className="w-5 h-5 text-sky-400" />
           </div>
           <div className="mt-3 text-2xl font-bold text-sky-400 font-mono">
-            ${stats?.cost_saved_usd ? stats.cost_saved_usd.toFixed(4) : '0.0000'}
+            ${(stats?.estimated_cost_saved_usd ?? 0).toFixed(4)}
           </div>
-          <span className="text-xs text-gray-500 mt-1 block">{stats?.tokens_saved?.toLocaleString() ?? 0} cached tokens</span>
+          <span className="text-xs text-gray-500 mt-1 block">
+            Total spend: ${(stats?.total_cost_usd ?? 0).toFixed(4)}
+          </span>
         </div>
 
         <div className="bg-gray-900 border border-gray-800 p-5 rounded-xl shadow-lg">
@@ -84,9 +122,11 @@ export const OverviewView: React.FC = () => {
             <Zap className="w-5 h-5 text-amber-400" />
           </div>
           <div className="mt-3 text-2xl font-bold text-amber-400 font-mono">
-            {stats?.p95_overhead_ms ? stats.p95_overhead_ms.toFixed(1) : '0.0'} ms
+            {(stats?.p95_overhead_ms ?? 0).toFixed(1)} ms
           </div>
-          <span className="text-xs text-gray-500 mt-1 block">Excluding provider upstream delay</span>
+          <span className="text-xs text-gray-500 mt-1 block">
+            {stats?.active_keys_count ?? keys.filter((k) => k.active).length} active keys
+          </span>
         </div>
       </div>
 
@@ -97,20 +137,45 @@ export const OverviewView: React.FC = () => {
           {keys.length === 0 ? (
             <p className="text-xs text-gray-500 py-4">No active API keys found.</p>
           ) : (
-            keys.map((k) => (
-              <div key={k.id} className="py-3 flex items-center justify-between">
-                <div>
-                  <span className="text-sm font-medium text-gray-200">{k.name}</span>
-                  <span className="ml-3 font-mono text-xs text-emerald-400">{k.key_prefix}...</span>
+            keys.map((k) => {
+              const monthlySpend = spendByKeyId.get(k.id) ?? 0;
+              const budget = k.monthly_budget_usd || 0;
+              const pct = budget > 0 ? Math.min(100, (monthlySpend / budget) * 100) : 0;
+              const barColor =
+                pct >= 90 ? 'bg-rose-500' : pct >= 70 ? 'bg-amber-500' : 'bg-emerald-500';
+              return (
+                <div key={k.id} className="py-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-sm font-medium text-gray-200">{k.name}</span>
+                      <span className="font-mono text-xs text-emerald-400">{k.key_prefix}...</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                          k.active
+                            ? 'bg-emerald-950 text-emerald-400 border-emerald-800'
+                            : 'bg-rose-950 text-rose-400 border-rose-800'
+                        }`}
+                      >
+                        {k.active ? 'Active' : 'Revoked'}
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-xs text-gray-400">Limit: {k.rate_limit_rpm} RPM</span>
+                      <span className="ml-4 text-xs font-mono text-gray-200">
+                        {budget > 0
+                          ? `$${monthlySpend.toFixed(4)} / $${budget.toFixed(2)}`
+                          : `$${monthlySpend.toFixed(4)} / Unlimited`}
+                      </span>
+                    </div>
+                  </div>
+                  {budget > 0 && (
+                    <div className="w-full h-1.5 bg-gray-950 rounded-full overflow-hidden border border-gray-800">
+                      <div className={`h-full ${barColor} transition-all`} style={{ width: `${pct}%` }} />
+                    </div>
+                  )}
                 </div>
-                <div className="text-right">
-                  <span className="text-xs text-gray-400">Limit: {k.rate_limit_rpm} RPM</span>
-                  <span className="ml-4 text-xs font-mono text-gray-200">
-                    Budget: {k.monthly_budget_usd ? `$${k.monthly_budget_usd}` : 'Unlimited'}
-                  </span>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

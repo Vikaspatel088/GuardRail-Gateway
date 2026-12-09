@@ -20,7 +20,8 @@ dev:
 	$(UVICORN) gateway.main:app --host 0.0.0.0 --port 8080 --reload
 
 test:
-	$(PYTHON) -m pytest tests -v --cov=gateway --cov-report=term-missing
+	$(PYTHON) -m pytest tests -v -m "not benchmark" --cov=gateway --cov-report=term-missing
+	$(PYTHON) -m pytest tests -v -m benchmark
 
 lint:
 	$(PYTHON) -m ruff check gateway tests

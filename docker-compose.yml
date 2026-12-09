@@ -1,10 +1,9 @@
-version: "3.8"
-
 services:
   gateway:
     build:
       context: .
       dockerfile: Dockerfile
+    image: guardrail-gateway:latest
     container_name: guardrail-gateway
     restart: unless-stopped
     ports:
@@ -16,10 +15,19 @@ services:
       - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/guardrail_gateway
       - REDIS_URL=redis://redis:6379/0
       - REDIS_FAIL_CLOSED=true
-      - ADMIN_TOKEN=${ADMIN_TOKEN:-gr_admin_dev_token_change_in_production}
+      - ADMIN_TOKEN=${ADMIN_TOKEN:?ADMIN_TOKEN must be set before starting GuardRail Gateway}
       - MOCK_PROVIDER_ENABLED=true
       - MOCK_DEFAULT_LATENCY_MS=20
+      - UPSTREAM_OPENAI_API_BASE=${UPSTREAM_OPENAI_API_BASE:-https://api.openai.com/v1}
+      - UPSTREAM_OPENAI_API_KEY=${UPSTREAM_OPENAI_API_KEY:-}
       - LOG_LEVEL=INFO
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -42,10 +50,10 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: guardrail_gateway
-    ports:
-      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    security_opt:
+      - no-new-privileges:true
     networks:
       - guardrail-net
     healthcheck:
@@ -58,10 +66,12 @@ services:
     image: redis:7-alpine
     container_name: guardrail-redis
     restart: unless-stopped
-    ports:
-      - "6379:6379"
     volumes:
       - redisdata:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - guardrail-net
     healthcheck:
@@ -74,15 +84,31 @@ services:
     build:
       context: ./dashboard
       dockerfile: Dockerfile
+    image: guardrail-dashboard:latest
     container_name: guardrail-dashboard
     restart: unless-stopped
     ports:
-      - "3000:80"
+      - "3000:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       gateway:
         condition: service_healthy
     networks:
       - guardrail-net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
 
 networks:
   guardrail-net:

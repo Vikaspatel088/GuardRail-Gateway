@@ -65,6 +65,7 @@ async def authenticate_api_key(
                 "error": {
                     "message": "Missing API key. Please provide Bearer token in Authorization header.",
                     "type": "invalid_request_error",
+                    "param": None,
                     "code": "missing_api_key",
                 }
             },
@@ -78,6 +79,7 @@ async def authenticate_api_key(
                 "error": {
                     "message": "Invalid API key format. Expected 'gr_live_...'",
                     "type": "invalid_request_error",
+                    "param": None,
                     "code": "invalid_api_key_format",
                 }
             },
@@ -85,24 +87,45 @@ async def authenticate_api_key(
 
     incoming_hash = hash_api_key(raw_key)
 
-    # Fast path: Bounded in-memory auth cache with immediate Redis revocation validation
+    # Fast path: Bounded in-memory auth cache with immediate Redis revocation & version validation
+    from gateway.config import settings
     from gateway.middleware.auth_cache import global_auth_cache
     from gateway.storage import redis as storage_redis
 
-    cached_key = global_auth_cache.get(incoming_hash)
-    if cached_key is not None:
-        # Check Redis revocation marker to guarantee immediate revocation
+    cached_entry = global_auth_cache.get_with_version(incoming_hash)
+    cached_key: ApiKey | None = None
+    if cached_entry is not None:
+        cached_key, cached_version = cached_entry
+        # Verify revocation & key version in a single Redis round-trip (no redundant PING)
         try:
             r = await storage_redis.get_redis_client()
-            if (
-                r is not None
-                and await storage_redis.check_redis_health()
-                and await r.exists(f"revoked_key:{cached_key.id}")
+            if r is None:
+                raise RuntimeError("Redis client unavailable")
+            revoked_val, remote_version = await r.mget(
+                f"revoked_key:{cached_key.id}",
+                f"key_version:{cached_key.id}",
+            )
+            if revoked_val is not None or (
+                remote_version is not None and remote_version != cached_version
             ):
                 global_auth_cache.invalidate(incoming_hash)
                 cached_key = None
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Redis check failed during cached auth lookup: %s", exc)
+            global_auth_cache.invalidate(incoming_hash)
+            cached_key = None
+            if settings.redis_fail_closed:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "error": {
+                            "message": "Authentication revocation state unavailable. Request rejected (fail-closed).",
+                            "type": "service_unavailable",
+                            "param": None,
+                            "code": "redis_unavailable",
+                        }
+                    },
+                ) from exc
 
     resolved_key: ApiKey | None = None
     if cached_key is not None:
@@ -120,13 +143,43 @@ async def authenticate_api_key(
                     "error": {
                         "message": "Authentication service temporarily unavailable.",
                         "type": "service_unavailable",
+                        "param": None,
                         "code": "auth_db_unavailable",
                     }
                 },
             ) from exc
 
         if resolved_key is not None and resolved_key.active and resolved_key.revoked_at is None:
-            global_auth_cache.put(incoming_hash, resolved_key)
+            key_version: str | None = None
+            cache_allowed = True
+            try:
+                r = await storage_redis.get_redis_client()
+                if r is not None:
+                    raw_ver = await r.get(f"key_version:{resolved_key.id}")
+                    key_version = str(raw_ver) if raw_ver is not None else None
+                else:
+                    cache_allowed = False
+            except Exception:
+                cache_allowed = False
+            if cache_allowed:
+                cached_snapshot = ApiKey(
+                    id=resolved_key.id,
+                    name=resolved_key.name,
+                    key_hash=resolved_key.key_hash,
+                    key_prefix=resolved_key.key_prefix,
+                    rate_limit_rpm=resolved_key.rate_limit_rpm,
+                    burst=resolved_key.burst,
+                    monthly_budget_usd=resolved_key.monthly_budget_usd,
+                    allowed_models=list(resolved_key.allowed_models or []),
+                    pii_mode=resolved_key.pii_mode,
+                    pii_type_config=dict(resolved_key.pii_type_config or {}),
+                    injection_mode=resolved_key.injection_mode,
+                    restore_pii=resolved_key.restore_pii,
+                    active=resolved_key.active,
+                    created_at=resolved_key.created_at,
+                    revoked_at=resolved_key.revoked_at,
+                )
+                global_auth_cache.put(incoming_hash, cached_snapshot, version=key_version)
 
     api_key = resolved_key
 
@@ -137,6 +190,7 @@ async def authenticate_api_key(
                 "error": {
                     "message": "Incorrect API key provided.",
                     "type": "invalid_request_error",
+                    "param": None,
                     "code": "invalid_api_key",
                 }
             },
@@ -149,6 +203,7 @@ async def authenticate_api_key(
                 "error": {
                     "message": "API key has been revoked or deactivated.",
                     "type": "invalid_request_error",
+                    "param": None,
                     "code": "revoked_api_key",
                 }
             },

@@ -7,6 +7,7 @@ DISABLED BY DEFAULT until the Day 3 PII redaction pipeline is active.
 """
 
 import hashlib
+import hmac
 import json
 import logging
 from collections.abc import AsyncGenerator
@@ -14,6 +15,8 @@ from typing import Any
 
 from redis.asyncio import Redis
 
+from gateway.config import settings
+from gateway.middleware.pii import PIIRedactionContext
 from gateway.schemas import (
     ChatCompletionChunk,
     ChatCompletionChunkChoice,
@@ -25,17 +28,49 @@ from gateway.schemas import (
 logger = logging.getLogger(__name__)
 
 
-def compute_scope_and_prompt_hashes(key_id: int, request: ChatCompletionRequest) -> tuple[str, str]:
+def _canonicalize_message_content(content: Any, pii_context: PIIRedactionContext | None) -> str:
+    if pii_context is None:
+        return str(content)
+    if isinstance(content, str):
+        return pii_context.canonicalize_text_for_cache(content)
+    if isinstance(content, list):
+        parts: list[Any] = []
+        for part in content:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ):
+                parts.append(
+                    {**part, "text": pii_context.canonicalize_text_for_cache(part["text"])}
+                )
+            else:
+                parts.append(part)
+        return json.dumps(parts, sort_keys=True, separators=(",", ":"))
+    return str(content)
+
+
+def compute_scope_and_prompt_hashes(
+    key_id: int,
+    request: ChatCompletionRequest,
+    pii_mode: str = "mask",
+    pii_type_config: dict[str, str] | None = None,
+    restore_pii: bool = False,
+    pii_context: PIIRedactionContext | None = None,
+) -> tuple[str, str]:
     """Compute scope hash and normalized prompt hash.
 
     Scope includes key_id, model, canonical representation of ALL output-affecting
-    parameters (temperature, top_p, max_tokens, stop, seed, response_format,
-    presence_penalty, frequency_penalty, logit_bias, n, tools, tool_choice),
-    and system prompts.
-    This guarantees cross-tenant isolation and produces a cache MISS whenever
-    ANY output-affecting parameter changes.
+    parameters, system prompts, and PII policy configuration.
+    When pii_context is supplied, placeholders are canonicalized and keyed HMACs of the
+    original PII values are mixed into the prompt hash so identical PII prompts hit cache
+    for the same key while different PII values or keys remain strictly isolated.
     """
-    system_prompts = [str(m.content) for m in request.messages if m.role == "system"]
+    system_prompts = [
+        _canonicalize_message_content(m.content, pii_context)
+        for m in request.messages
+        if m.role == "system"
+    ]
     sys_hash = hashlib.sha256("".join(system_prompts).encode("utf-8")).hexdigest()
 
     # Canonical dictionary of all output-affecting parameters
@@ -56,11 +91,40 @@ def compute_scope_and_prompt_hashes(key_id: int, request: ChatCompletionRequest)
     canonical_params_json = json.dumps(output_params, sort_keys=True, separators=(",", ":"))
     params_hash = hashlib.sha256(canonical_params_json.encode("utf-8")).hexdigest()
 
-    scope_str = f"{key_id}:{request.model}:{sys_hash}:{params_hash}"
+    policy_part = ""
+    if pii_context is not None or pii_type_config or pii_mode != "mask" or restore_pii:
+        policy_json = json.dumps(
+            {
+                "pii_mode": pii_mode,
+                "pii_type_config": pii_type_config or {},
+                "restore_pii": restore_pii,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        policy_part = f":{hashlib.sha256(policy_json.encode('utf-8')).hexdigest()[:16]}"
+
+    scope_str = f"{key_id}:{request.model}:{sys_hash}:{params_hash}{policy_part}"
     scope_hash = hashlib.sha256(scope_str.encode("utf-8")).hexdigest()[:16]
 
-    non_sys_messages = [f"{m.role}:{m.content}" for m in request.messages if m.role != "system"]
+    non_sys_messages = [
+        f"{m.role}:{_canonicalize_message_content(m.content, pii_context)}"
+        for m in request.messages
+        if m.role != "system"
+    ]
     prompt_str = "\n".join(non_sys_messages).strip()
+    if pii_context is not None and pii_context.redacted_values:
+        hmac_secret = (settings.admin_token or "guardrail-cache-hmac-default").encode("utf-8")
+        value_digests = [
+            hmac.new(
+                hmac_secret,
+                f"{key_id}:{pii_type}:{val}".encode(),
+                hashlib.sha256,
+            ).hexdigest()
+            for pii_type, val in pii_context.redacted_values
+        ]
+        prompt_str = f"{prompt_str}|pii:{','.join(value_digests)}"
+
     prompt_hash = hashlib.sha256(prompt_str.encode("utf-8")).hexdigest()
 
     return scope_hash, prompt_hash
@@ -79,17 +143,32 @@ class ExactMatchCache:
             return True
         if request.n is not None and request.n > 1:
             return True
+        if request.tools or request.tool_choice:
+            return True
         # Skip if any message uses tool calls
         return any(bool(msg.tool_calls) for msg in request.messages)
 
     async def get(
-        self, key_id: int, request: ChatCompletionRequest
+        self,
+        key_id: int,
+        request: ChatCompletionRequest,
+        pii_mode: str = "mask",
+        pii_type_config: dict[str, str] | None = None,
+        restore_pii: bool = False,
+        pii_context: PIIRedactionContext | None = None,
     ) -> ChatCompletionResponse | None:
         """Lookup cached response for this key and prompt."""
         if self.should_skip_cache(request):
             return None
 
-        scope_hash, prompt_hash = compute_scope_and_prompt_hashes(key_id, request)
+        scope_hash, prompt_hash = compute_scope_and_prompt_hashes(
+            key_id,
+            request,
+            pii_mode=pii_mode,
+            pii_type_config=pii_type_config,
+            restore_pii=restore_pii,
+            pii_context=pii_context,
+        )
         cache_key = f"cache:{scope_hash}:{prompt_hash}"
 
         cached_data = await self.redis.get(cache_key)
@@ -98,7 +177,10 @@ class ExactMatchCache:
 
         try:
             data = json.loads(cached_data)
-            return ChatCompletionResponse.model_validate(data)
+            resp = ChatCompletionResponse.model_validate(data)
+            if pii_context is not None:
+                resp = pii_context.rehydrate_cached_response(resp)
+            return resp
         except Exception as exc:
             logger.warning("Error deserializing cached response: %s", exc)
             return None
@@ -109,27 +191,49 @@ class ExactMatchCache:
         request: ChatCompletionRequest,
         response: ChatCompletionResponse,
         ttl_sec: int | None = None,
+        pii_mode: str = "mask",
+        pii_type_config: dict[str, str] | None = None,
+        restore_pii: bool = False,
+        pii_context: PIIRedactionContext | None = None,
     ) -> None:
         """Store response in cache with scoped key and TTL."""
         if self.should_skip_cache(request):
             return
 
-        scope_hash, prompt_hash = compute_scope_and_prompt_hashes(key_id, request)
+        scope_hash, prompt_hash = compute_scope_and_prompt_hashes(
+            key_id,
+            request,
+            pii_mode=pii_mode,
+            pii_type_config=pii_type_config,
+            restore_pii=restore_pii,
+            pii_context=pii_context,
+        )
         cache_key = f"cache:{scope_hash}:{prompt_hash}"
         ttl = ttl_sec or self.default_ttl_sec
 
+        storable_response = (
+            pii_context.canonicalize_response_for_cache(response)
+            if pii_context is not None
+            else response
+        )
+
         try:
-            serialized = json.dumps(response.model_dump())
+            serialized = json.dumps(storable_response.model_dump())
             await self.redis.set(cache_key, serialized, ex=ttl)
         except Exception as exc:
             logger.warning("Error saving response to cache: %s", exc)
 
     async def replay_streaming_cache(
-        self, cached_response: ChatCompletionResponse
+        self,
+        cached_response: ChatCompletionResponse,
+        include_usage: bool = False,
     ) -> AsyncGenerator[ChatCompletionChunk, None]:
         """Replay cached completion as OpenAI streaming SSE chunks."""
         completion_id = cached_response.id
         model = cached_response.model
+        finish_reason = (
+            cached_response.choices[0].finish_reason if cached_response.choices else "stop"
+        ) or "stop"
 
         # 1. Delta role header
         yield ChatCompletionChunk(
@@ -149,22 +253,23 @@ class ExactMatchCache:
         ) or ""
 
         # 2. Word chunks
-        words = content.split(" ")
-        for i, word in enumerate(words):
-            suffix = " " if i < len(words) - 1 else ""
-            yield ChatCompletionChunk(
-                id=completion_id,
-                model=model,
-                choices=[
-                    ChatCompletionChunkChoice(
-                        index=0,
-                        delta=ChatDelta(content=word + suffix),
-                        finish_reason=None,
-                    )
-                ],
-            )
+        if content:
+            words = content.split(" ")
+            for i, word in enumerate(words):
+                suffix = " " if i < len(words) - 1 else ""
+                yield ChatCompletionChunk(
+                    id=completion_id,
+                    model=model,
+                    choices=[
+                        ChatCompletionChunkChoice(
+                            index=0,
+                            delta=ChatDelta(content=word + suffix),
+                            finish_reason=None,
+                        )
+                    ],
+                )
 
-        # 3. Stop chunk
+        # 3. Stop chunk preserving cached finish_reason
         yield ChatCompletionChunk(
             id=completion_id,
             model=model,
@@ -172,7 +277,16 @@ class ExactMatchCache:
                 ChatCompletionChunkChoice(
                     index=0,
                     delta=ChatDelta(),
-                    finish_reason="stop",
+                    finish_reason=finish_reason,
                 )
             ],
         )
+
+        # 4. Usage chunk if requested
+        if include_usage:
+            yield ChatCompletionChunk(
+                id=completion_id,
+                model=model,
+                choices=[],
+                usage=cached_response.usage,
+            )

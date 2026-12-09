@@ -1,7 +1,7 @@
 """Deterministic mock LLM provider for reliable local development and testing."""
 
 import asyncio
-import random
+import secrets
 import time
 import uuid
 from collections.abc import AsyncGenerator
@@ -17,6 +17,8 @@ from gateway.schemas import (
     ChatResponseMessage,
     UsageInfo,
 )
+
+_SYSTEM_RNG = secrets.SystemRandom()
 
 
 class MockLLMProvider(BaseLLMProvider):
@@ -42,7 +44,7 @@ class MockLLMProvider(BaseLLMProvider):
             await asyncio.sleep(0.05)
             raise TimeoutError("Simulated upstream provider timeout")
 
-        if self.simulated_failure_rate > 0.0 and random.random() < self.simulated_failure_rate:
+        if self.simulated_failure_rate > 0.0 and _SYSTEM_RNG.random() < self.simulated_failure_rate:
             raise RuntimeError("Simulated upstream provider failure")
 
         if self.default_latency_ms > 0:
@@ -108,16 +110,17 @@ class MockLLMProvider(BaseLLMProvider):
         )
 
         # Word-by-word streaming deltas
-        for word in words:
+        for idx, word in enumerate(words):
             if self.default_latency_ms > 0:
                 await asyncio.sleep((self.default_latency_ms / 1000.0) / max(len(words), 1))
+            suffix = " " if idx < len(words) - 1 else ""
             yield ChatCompletionChunk(
                 id=completion_id,
                 model=request.model,
                 choices=[
                     ChatCompletionChunkChoice(
                         index=0,
-                        delta=ChatDelta(content=word + " "),
+                        delta=ChatDelta(content=word + suffix),
                         finish_reason=None,
                     )
                 ],
@@ -135,6 +138,21 @@ class MockLLMProvider(BaseLLMProvider):
                 )
             ],
         )
+
+        # Emit usage chunk only when stream_options.include_usage is requested
+        if request.stream_options and request.stream_options.include_usage:
+            prompt_tokens = sum(len(str(m.content).split()) for m in request.messages)
+            completion_tokens = len(words)
+            yield ChatCompletionChunk(
+                id=completion_id,
+                model=request.model,
+                choices=[],
+                usage=UsageInfo(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=prompt_tokens + completion_tokens,
+                ),
+            )
 
     async def check_health(self) -> bool:
         """Mock provider health check."""

@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-import random
+import secrets
 from collections.abc import AsyncGenerator
 
 from gateway.providers.base import BaseLLMProvider
@@ -14,6 +14,7 @@ from gateway.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+_SYSTEM_RNG = secrets.SystemRandom()
 
 
 class ResilientRouter:
@@ -70,7 +71,9 @@ class ResilientRouter:
 
                     if attempt < self.max_retries:
                         # Exponential backoff with jitter
-                        sleep_time = self.initial_backoff * (2**attempt) + random.uniform(0, 0.05)
+                        sleep_time = self.initial_backoff * (2**attempt) + _SYSTEM_RNG.uniform(
+                            0, 0.05
+                        )
                         await asyncio.sleep(sleep_time)
 
         # 2. Failover to Fallback Provider
@@ -97,27 +100,49 @@ class ResilientRouter:
     async def stream_complete(
         self, request: ChatCompletionRequest
     ) -> AsyncGenerator[tuple[ChatCompletionChunk, str], None]:
-        """Stream completion from primary or fallback provider."""
+        """Stream completion from primary or fallback provider.
+
+        Fallback only occurs if primary fails BEFORE yielding any chunk,
+        preventing mid-stream corruption of an already-started SSE response.
+        """
         primary_available = True
         if self.breaker:
             primary_available = await self.breaker.is_available()
 
+        last_exc: Exception | None = None
         if primary_available:
+            yielded_any = False
             try:
                 async for chunk in self.primary.stream_complete(request):
+                    yielded_any = True
                     yield chunk, "primary"
                 if self.breaker:
                     await self.breaker.record_success()
                 return
             except Exception as exc:
+                last_exc = exc
                 logger.warning("Primary streaming error: %s", exc)
                 if self.breaker:
                     await self.breaker.record_failure()
+                if yielded_any:
+                    # Do not fall over mid-stream after partial output was already emitted
+                    raise
 
         if self.fallback:
             logger.info("Failing over streaming request to fallback provider")
-            async for chunk in self.fallback.stream_complete(request):
-                yield chunk, "fallback"
-            return
+            try:
+                async for chunk in self.fallback.stream_complete(request):
+                    yield chunk, "fallback"
+                return
+            except TimeoutError as fb_timeout:
+                raise TimeoutError("All configured upstream providers timed out.") from fb_timeout
+            except Exception as fb_exc:
+                if isinstance(last_exc, TimeoutError):
+                    raise TimeoutError("All configured upstream providers timed out.") from fb_exc
+                raise RuntimeError("All configured upstream providers failed.") from fb_exc
 
+        if isinstance(last_exc, TimeoutError):
+            raise TimeoutError(
+                "Primary provider timed out and no fallback provider is available."
+            ) from last_exc
         raise RuntimeError("Primary streaming failed and no fallback is available.")

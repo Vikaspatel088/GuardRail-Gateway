@@ -1,7 +1,10 @@
 """Configuration management for GuardRail Gateway."""
 
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+import json
+from typing import Annotated
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -18,7 +21,10 @@ class Settings(BaseSettings):
     gateway_env: str = Field(
         default="development", description="Environment: development, test, production"
     )
-    gateway_host: str = Field(default="0.0.0.0", description="Bind host")
+    gateway_host: str = Field(
+        default="127.0.0.1",
+        description="Bind host (set GATEWAY_HOST=0.0.0.0 in container environments)",
+    )
     gateway_port: int = Field(default=8080, description="Bind port")
     log_level: str = Field(default="INFO", description="Logging level")
     debug: bool = Field(default=False, description="Debug mode")
@@ -27,10 +33,26 @@ class Settings(BaseSettings):
     admin_token: str | None = Field(
         default=None, description="Admin secret token; required for /admin routes"
     )
-    allowed_origins: list[str] = Field(
+    allowed_origins: Annotated[list[str], NoDecode] = Field(
         default=["http://localhost:5173", "http://localhost:3000", "http://127.0.0.1:5173"],
-        description="Allowed CORS origins",
+        description="Allowed CORS origins (JSON array or comma-separated string)",
     )
+
+    @field_validator("allowed_origins", mode="before")
+    @classmethod
+    def parse_allowed_origins(cls, v: object) -> list[str]:
+        if isinstance(v, list):
+            return [str(item).strip() for item in v if str(item).strip()]
+        if isinstance(v, str):
+            stripped = v.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+            return [part.strip() for part in stripped.split(",") if part.strip()]
+        raise ValueError("allowed_origins must be a list of strings, JSON array, or CSV string")
 
     # Database
     database_url: str = Field(
@@ -68,13 +90,20 @@ class Settings(BaseSettings):
         default=0.0, description="Simulated failure probability 0.0-1.0"
     )
 
-    # Caching (Disabled by default until Day 3 PII redaction pipeline is active)
+    # Caching: Enabled by default now that Day 3 post-redaction caching is wired.
+    # Justified by sentinel & isolation tests verifying zero raw PII in cache and tenant isolation:
+    # - tests/integration/test_day3_verification.py::test_sentinel_no_raw_pii_in_cache_or_db
+    # - tests/integration/test_cache_isolation.py
     cache_enabled: bool = Field(
         default=True, description="Enable request caching (requires post-redacted text)"
     )
     cache_ttl_seconds: int = Field(default=3600, description="Exact-match cache TTL in seconds")
 
     # Injection Classifier Layer (Day 4: TF-IDF + Logistic Regression)
+    # Single source of truth for injection flag/block thresholds across middleware, classifier, and admin API.
+    # Validation sweep on val.json (100 samples) yields Precision=1.00, Recall=1.00, FPR=0.00 across 0.35..0.90;
+    # 0.60 was selected as the highest zero-FP candidate during training (classifier_weights.json decision_threshold=0.60),
+    # paired with a stricter 0.85 blocking threshold to limit false-positive blocks on unseen benign prompts.
     classifier_enabled: bool = Field(
         default=True, description="Enable TF-IDF Logistic Regression injection classifier"
     )
@@ -88,7 +117,11 @@ class Settings(BaseSettings):
     )
     classifier_threshold: float = Field(
         default=0.60,
-        description="Default decision threshold for injection classification",
+        description="Flag decision threshold for L2 injection classification",
+    )
+    classifier_threshold_block: float = Field(
+        default=0.85,
+        description="Strict blocking threshold for L2 injection classification",
     )
 
     # Routing & Circuit Breaker

@@ -6,6 +6,8 @@
 
 import time
 
+import pytest
+
 from gateway.detectors.heuristics import HeuristicInjectionDetector
 from gateway.detectors.pii_rules import PIIRuleDetector
 from gateway.middleware.pii import PIIRedactionContext, PIIRedactionEngine
@@ -185,6 +187,7 @@ def test_measure_heuristic_recall_and_false_positives() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.benchmark
 def test_measure_multi_size_pipeline_latencies() -> None:
     engine = PIIRedactionEngine()
     heuristic = HeuristicInjectionDetector()

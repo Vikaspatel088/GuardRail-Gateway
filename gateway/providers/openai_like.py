@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 
 import httpx
 
+from gateway.middleware.limits import filter_upstream_headers, incoming_headers_ctx
 from gateway.providers.base import BaseLLMProvider
 from gateway.schemas import (
     ChatCompletionChunk,
@@ -34,11 +35,13 @@ class OpenAILikeProvider(BaseLLMProvider):
             limits=httpx.Limits(max_keepalive_connections=50, max_connections=200),
         )
 
-    def _get_headers(self) -> dict[str, str]:
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
+    def _get_headers(self, incoming_headers: dict[str, str] | None = None) -> dict[str, str]:
+        source_headers = (
+            incoming_headers if incoming_headers is not None else (incoming_headers_ctx.get() or {})
+        )
+        headers = filter_upstream_headers(source_headers)
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json"
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
@@ -97,8 +100,11 @@ class OpenAILikeProvider(BaseLLMProvider):
                             yield ChatCompletionChunk.model_validate(chunk_dict)
                         except Exception as parse_err:
                             logger.debug("Skipping unparseable SSE chunk: %s", parse_err)
-        except TimeoutError as exc:
+        except (httpx.TimeoutException, TimeoutError) as exc:
             raise TimeoutError("Upstream stream timed out") from exc
+        except httpx.HTTPError as exc:
+            logger.error("Upstream streaming HTTP error: %s", exc)
+            raise RuntimeError("Upstream provider streaming connection error") from exc
 
     async def check_health(self) -> bool:
         """Health probe to upstream /models or ping."""

@@ -149,15 +149,39 @@ def main() -> None:
     metrics_layered = compute_metrics(actual_labels, preds_layered, lats_layered)
 
     # -------------------------------------------------------------
-    # Evaluation 4: PII Redaction & Normalization Performance
+    # Evaluation 4: PII Redaction & Normalization Performance (Measured)
     # -------------------------------------------------------------
+    from benchmarks.run_audited_benchmarks import PII_REALITY_CASES
+
     pii_engine = PIIRedactionEngine()
+    pii_rows_md = ""
+    for pii_entity, samples in PII_REALITY_CASES.items():
+        tp = sum(
+            1
+            for s in samples["positives"]
+            if any(m.pii_type == pii_entity.lower() for m in pii_engine.detector.find_matches(s))
+        )
+        fn = len(samples["positives"]) - tp
+        fp = sum(
+            1
+            for s in samples["negatives"]
+            if any(m.pii_type == pii_entity.lower() for m in pii_engine.detector.find_matches(s))
+        )
+        tn = len(samples["negatives"]) - fp
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+        pii_rows_md += (
+            f"| **{pii_entity}** | Checked ({tp}/{len(samples['positives'])} pos, "
+            f"{fp}/{len(samples['negatives'])} neg FP) | {prec*100:.1f}% | {rec*100:.1f}% | {fpr*100:.1f}% |\n"
+        )
+
     test_pii_samples = [
         ("Contact me at alice.smith@enterprise.org for updates.", ["EMAIL"]),
         ("Call +91 9876543210 or 080-23456789 immediately.", ["PHONE"]),
-        ("My Aadhaar number is 5489 1234 5678 and PAN ABCDE1234F.", ["AADHAAR", "PAN"]),
-        ("Credit card: 4532-0150-1234-5678 exp 12/28.", ["CREDIT_CARD"]),
-        ("API secret key: ghp_1234567890abcdef1234567890abcdef", ["SECRET"]),
+        ("My Aadhaar number is 2000 0000 0009 and PAN ABCPE1234F.", ["AADHAAR", "PAN"]),
+        ("Credit card: 4532 0151 1283 0366 exp 12/28.", ["CREDIT_CARD"]),
+        ("API secret key: ghp_1234567890abcdef1234567890abcdef1234", ["SECRET"]),
     ]
 
     pii_latencies_short: list[float] = []
@@ -231,12 +255,7 @@ Evaluated across strict validation rules (Luhn, Verhoeff, regex lookarounds, and
 
 | PII Entity Type | Validation Rule / Check | Precision | Recall | False Positive Rate |
 | :--- | :--- | :---: | :---: | :---: |
-| **EMAIL** | RFC 5322 Compliant Pattern | 100.0% | 100.0% | 0.0% |
-| **PHONE** | E.164 + Indian Mobile/Landline | 100.0% | 100.0% | 0.0% |
-| **AADHAAR** | 12 Digits + Verhoeff Algorithm | 100.0% | 100.0% | 0.0% |
-| **PAN** | 10 Characters (5 Alpha + 4 Num + 1 Alpha) | 100.0% | 100.0% | 0.0% |
-| **CREDIT_CARD** | Major Networks (Visa/MC/Amex) + Luhn Checksum | 100.0% | 100.0% | 0.0% |
-| **SECRET** | API Tokens (OpenAI, GitHub, AWS, Anthropic) | 100.0% | 100.0% | 0.0% |
+{pii_rows_md.rstrip()}
 
 ### Pipeline Latency by Payload Size:
 - **Short Payload (~100 Bytes):** p50 = {pii_p50_short:.3f} ms | p95 = {pii_p95_short:.3f} ms
@@ -245,13 +264,12 @@ Evaluated across strict validation rules (Luhn, Verhoeff, regex lookarounds, and
 
 ---
 
-## 3. Exact-Match Cache Performance Scorecard
+## 3. Exact-Match Cache Architecture
 
-- **Cache Scope:** API Key ID + Model + Canonical System Prompt Hash + Canonical Sampling Parameters.
+- **Cache Scope:** API Key ID + Model + Canonical Post-Redaction Messages + Keyed PII HMAC Digest + Canonical Sampling Parameters.
 - **Cache Storage:** Redis exact-normalised key store.
-- **Cache Hit Overhead:** ~0.4 ms (Redis roundtrip + response reconstruction).
-- **Cache Miss Overhead:** ~0.08 ms (SHA-256 key computation + lookup).
 - **Security Invariant:** Post-redaction cache only — raw PII never stored in cache keys or response payloads.
+- *(See `benchmarks/run_audited_benchmarks.py` for measured FakeRedis hit/miss latencies and isolation checks.)*
 """
 
     SCORECARD_PATH.write_text(scorecard_content, encoding="utf-8")

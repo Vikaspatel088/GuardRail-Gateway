@@ -1,7 +1,14 @@
 [allowlist]
-description = "Ignore virtual environments and build artifacts"
+description = "Ignore virtual environments, node dependencies, build outputs, and caches"
 paths = [
   '''(?i)\.venv/''',
   '''(?i)\.git/''',
-  '''(?i)__pycache__/'''
+  '''(?i)__pycache__/''',
+  '''(?i)node_modules/''',
+  '''(?i)dashboard/dist/''',
+  '''(?i)\.mypy_cache/''',
+  '''(?i)\.hypothesis/''',
+  '''(?i)\.pytest_cache/''',
+  '''(?i)\.ruff_cache/''',
+  '''(?i)\.coverage$''',
 ]

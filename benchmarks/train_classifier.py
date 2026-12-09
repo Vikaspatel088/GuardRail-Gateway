@@ -173,7 +173,7 @@ def train() -> None:
     val_actual = [item["label"] for item in val_data]
     val_scores = [predict_score(item["text"]) for item in val_data]
 
-    best_thresh = 0.50
+    best_thresh = 0.60
     best_f1 = 0.0
 
     for thresh_candidate in [0.35, 0.40, 0.45, 0.50, 0.55, 0.60]:

@@ -17,10 +17,13 @@ import re
 import secrets
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from gateway.detectors.normalize import normalize_text
 from gateway.detectors.pii_rules import PIIMatch, PIIRuleDetector, PIIType
+
+if TYPE_CHECKING:
+    from gateway.schemas import ChatCompletionResponse
 
 PIIMode = Literal["mask", "hash", "block", "off"]
 
@@ -33,22 +36,183 @@ class PIIRedactionContext:
     counters: dict[PIIType, int] = field(default_factory=dict)
     restore_map: dict[str, str] = field(default_factory=dict)
     detected_counts: dict[str, int] = field(default_factory=dict)
+    slot_to_placeholder: dict[str, str] = field(default_factory=dict)
+    placeholder_to_slot: dict[str, str] = field(default_factory=dict)
+    redacted_values: list[tuple[str, str]] = field(default_factory=list)
 
     def generate_placeholder(self, pii_type: PIIType, original_value: str, mode: PIIMode) -> str:
         """Create placeholder for redacted PII value."""
         self.detected_counts[pii_type] = self.detected_counts.get(pii_type, 0) + 1
+        slot_idx = len(self.redacted_values) + 1
 
         if mode == "hash":
             digest = hashlib.sha256(f"{self.salt}:{original_value}".encode()).hexdigest()[:12]
             placeholder = f"[{pii_type.upper()}_HASH_{digest}]"
+            canonical_slot = f"[{pii_type.upper()}_HASH_SLOT_{slot_idx}]"
         else:
             # Default: mask
             idx = self.counters.get(pii_type, 0) + 1
             self.counters[pii_type] = idx
             placeholder = f"[{pii_type.upper()}_{idx}_{self.salt}]"
+            canonical_slot = f"[{pii_type.upper()}_{idx}]"
 
         self.restore_map[placeholder] = original_value
+        self.slot_to_placeholder[canonical_slot] = placeholder
+        self.placeholder_to_slot[placeholder] = canonical_slot
+        self.redacted_values.append((pii_type, original_value))
         return placeholder
+
+    def canonicalize_text_for_cache(self, text: str) -> str:
+        """Replace request-salted placeholders with canonical slots for cache storage/keying."""
+        if not text or not self.placeholder_to_slot:
+            return text
+        out = text
+        for placeholder, slot in self.placeholder_to_slot.items():
+            out = out.replace(placeholder, slot)
+        return out
+
+    def rehydrate_text_from_cache(self, text: str) -> str:
+        """Map canonical cache slots back to this request's salted placeholders."""
+        if not text or not self.slot_to_placeholder:
+            return text
+        out = text
+        for slot, placeholder in self.slot_to_placeholder.items():
+            out = out.replace(slot, placeholder)
+        return out
+
+    def canonicalize_response_for_cache(
+        self, response: "ChatCompletionResponse"
+    ) -> "ChatCompletionResponse":
+        """Return a copy of response with salted placeholders replaced by canonical slots."""
+        if not self.placeholder_to_slot or not response.choices:
+            return response
+        new_choices = []
+        for choice in response.choices:
+            msg = choice.message
+            new_content = (
+                self.canonicalize_text_for_cache(msg.content)
+                if isinstance(msg.content, str)
+                else msg.content
+            )
+            new_msg = msg.model_copy(update={"content": new_content})
+            new_choices.append(choice.model_copy(update={"message": new_msg}))
+        return response.model_copy(update={"choices": new_choices})
+
+    def rehydrate_cached_response(
+        self, response: "ChatCompletionResponse"
+    ) -> "ChatCompletionResponse":
+        """Map canonical slots in cached response to the current request's placeholders."""
+        if not self.slot_to_placeholder or not response.choices:
+            return response
+        new_choices = []
+        for choice in response.choices:
+            msg = choice.message
+            new_content = (
+                self.rehydrate_text_from_cache(msg.content)
+                if isinstance(msg.content, str)
+                else msg.content
+            )
+            new_msg = msg.model_copy(update={"content": new_content})
+            new_choices.append(choice.model_copy(update={"message": new_msg}))
+        return response.model_copy(update={"choices": new_choices})
+
+
+_PLACEHOLDER_PREFIXES = ("EMAIL_", "PHONE_", "AADHAAR_", "PAN_", "CREDIT_CARD_", "SECRET_")
+_ESCAPED_PREFIXES = tuple(f"\\[{prefix}" for prefix in _PLACEHOLDER_PREFIXES)
+
+
+class StreamingPIIRestorer:
+    """Stateful streaming buffer that restores request-scoped placeholders across arbitrary chunk splits.
+
+    Handles:
+    - Placeholders split across 2+ chunks.
+    - Nested '[' sequences (e.g. '[[EMAIL_1_abcd]') by emitting outer '[' before inner '['.
+    - Escaped neutralized brackets ('\\[EMAIL_...') split across chunks, unescaping to '[EMAIL_...'
+      without restoring forged placeholders.
+    """
+
+    def __init__(self, context: PIIRedactionContext, max_placeholder_len: int = 40) -> None:
+        self.context = context
+        self.max_placeholder_len = max_placeholder_len
+        self._buffer = ""
+
+    def feed(self, chunk: str) -> str:
+        """Consume a delta text chunk and return the safe-to-emit restored prefix."""
+        if not chunk:
+            return ""
+        self._buffer += chunk
+        out_parts: list[str] = []
+
+        while self._buffer:
+            bs_pos = self._buffer.find("\\")
+            br_pos = self._buffer.find("[")
+
+            if bs_pos == -1 and br_pos == -1:
+                out_parts.append(self._buffer)
+                self._buffer = ""
+                break
+
+            if bs_pos != -1 and (br_pos == -1 or bs_pos < br_pos):
+                if bs_pos > 0:
+                    out_parts.append(self._buffer[:bs_pos])
+                    self._buffer = self._buffer[bs_pos:]
+
+                matched_prefix = next(
+                    (ep for ep in _ESCAPED_PREFIXES if self._buffer.startswith(ep)),
+                    None,
+                )
+                if matched_prefix is not None:
+                    # Unescape \[TYPE_ -> [TYPE_ directly so subsequent text cannot match restore_map
+                    out_parts.append(matched_prefix[1:])
+                    self._buffer = self._buffer[len(matched_prefix) :]
+                    continue
+
+                if any(ep.startswith(self._buffer) for ep in _ESCAPED_PREFIXES):
+                    # Partial escape sequence at chunk boundary; wait for more data
+                    break
+
+                # Regular backslash not starting an escaped placeholder prefix
+                out_parts.append(self._buffer[0])
+                self._buffer = self._buffer[1:]
+                continue
+
+            # br_pos != -1 and (bs_pos == -1 or br_pos < bs_pos)
+            if br_pos > 0:
+                out_parts.append(self._buffer[:br_pos])
+                self._buffer = self._buffer[br_pos:]
+
+            next_open = self._buffer.find("[", 1)
+            closing_pos = self._buffer.find("]")
+
+            if next_open != -1 and (closing_pos == -1 or next_open < closing_pos):
+                # Nested '[' before any ']': outer '[' cannot start a placeholder
+                out_parts.append(self._buffer[:next_open])
+                self._buffer = self._buffer[next_open:]
+                continue
+
+            if closing_pos != -1:
+                candidate = self._buffer[: closing_pos + 1]
+                out_parts.append(self.context.restore_map.get(candidate, candidate))
+                self._buffer = self._buffer[closing_pos + 1 :]
+                continue
+
+            if len(self._buffer) > self.max_placeholder_len:
+                out_parts.append(self._buffer[0])
+                self._buffer = self._buffer[1:]
+                continue
+
+            # Wait for next chunk to complete placeholder
+            break
+
+        return "".join(out_parts)
+
+    def flush(self) -> str:
+        """Flush any remaining buffered text on stream completion."""
+        if not self._buffer:
+            return ""
+        restored = self.context.restore_map.get(self._buffer, self._buffer)
+        self._buffer = ""
+        return restored
 
 
 class PIIRedactionEngine:
@@ -74,23 +238,25 @@ class PIIRedactionEngine:
 
         type_config optionally overrides mode for specific PII types (e.g. {'email': 'block', 'phone': 'hash'}).
         """
-        if not text or mode == "off":
-            return text, []
-
         type_cfg = type_config or {}
+        if not text:
+            return text, []
+        if mode == "off" and not any(v != "off" for v in type_cfg.values()):
+            return text, []
 
         # 1. Neutralize pre-existing placeholders
         neutralized_text = self.neutralize_existing_placeholders(text)
 
-        # 2. Normalize and compute offset map
-        norm_result = normalize_text(neutralized_text)
+        # 2. Normalize without casefolding so case-sensitive prefixes (e.g. AWS AKIA) still match
+        norm_result = normalize_text(neutralized_text, casefold=False)
 
-        # 3. Detect PII on normalized view
-        matches = self.detector.find_matches(norm_result.normalized_text)
+        # 3. Detect PII on normalized view and filter out types explicitly disabled via type_cfg
+        raw_matches = self.detector.find_matches(norm_result.normalized_text)
+        matches = [m for m in raw_matches if type_cfg.get(m.pii_type, mode) != "off"]
         if not matches:
             return neutralized_text, []
 
-        # Check if any match triggers 'block' under default or per-type config
+        # Check if any active match triggers 'block' under default or per-type config
         if any(type_cfg.get(m.pii_type, mode) == "block" for m in matches):
             return neutralized_text, matches
 
@@ -142,46 +308,14 @@ class PIIRedactionEngine:
         context: PIIRedactionContext,
         max_placeholder_len: int = 40,
     ) -> AsyncGenerator[str, None]:
-        """Buffer chunks when an unclosed '[' is detected up to max placeholder length."""
-        buffer = ""
+        """Buffer chunks when an unclosed '[' or escaped '\\[' is detected."""
+        restorer = StreamingPIIRestorer(context, max_placeholder_len=max_placeholder_len)
 
         async for chunk in chunk_generator:
-            buffer += chunk
+            out = restorer.feed(chunk)
+            if out:
+                yield out
 
-            # While buffer has text, check if we can emit safely
-            while buffer:
-                bracket_pos = buffer.find("[")
-                if bracket_pos == -1:
-                    # No placeholder start in buffer; emit everything
-                    yield buffer
-                    buffer = ""
-                    break
-
-                # We have a '[' at bracket_pos
-                # Emit everything prior to '['
-                if bracket_pos > 0:
-                    yield buffer[:bracket_pos]
-                    buffer = buffer[bracket_pos:]
-
-                # Now buffer starts with '['
-                closing_pos = buffer.find("]")
-                if closing_pos != -1:
-                    # Complete placeholder found!
-                    candidate = buffer[: closing_pos + 1]
-                    restored = context.restore_map.get(candidate, candidate)
-                    yield restored
-                    buffer = buffer[closing_pos + 1 :]
-                else:
-                    # Closing bracket not found yet
-                    if len(buffer) > max_placeholder_len:
-                        # Exceeded max placeholder length, cannot be a valid placeholder; emit and proceed
-                        yield buffer[0]
-                        buffer = buffer[1:]
-                    else:
-                        # Wait for next chunk to complete placeholder
-                        break
-
-        # Flush any remaining buffer on stream completion
-        if buffer:
-            restored = context.restore_map.get(buffer, buffer)
-            yield restored
+        tail = restorer.flush()
+        if tail:
+            yield tail

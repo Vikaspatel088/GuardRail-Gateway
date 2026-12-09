@@ -108,3 +108,45 @@ async def test_cross_worker_rate_limit_lowering_real_redis(shared_redis: aioredi
         worker_a_cache.invalidate_by_id(1001)
 
     assert worker_a_cache.get("hash_patch_123") is None
+
+
+@pytest.mark.requires_real_redis
+@pytest.mark.asyncio
+async def test_token_bucket_concurrency_real_redis(shared_redis: aioredis.Redis):
+    """Verify atomic Lua token bucket under 50 concurrent requests against real Redis 7."""
+    import asyncio
+
+    from gateway.middleware.ratelimit import TokenBucketRateLimiter
+
+    limiter = TokenBucketRateLimiter(shared_redis)
+    results = await asyncio.gather(
+        *[limiter.check_rate_limit(key_id=7777, rpm=60, burst=10) for _ in range(50)]
+    )
+    allowed_count = sum(1 for allowed, _, _ in results if allowed)
+    denied_count = sum(1 for allowed, _, _ in results if not allowed)
+
+    assert allowed_count == 10
+    assert denied_count == 40
+
+
+@pytest.mark.requires_real_redis
+@pytest.mark.asyncio
+async def test_redis_failure_remains_fail_closed_real_redis(
+    shared_redis: aioredis.Redis, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify real Redis outage under redis_fail_closed=True still fails closed."""
+    from gateway.config import settings
+    from gateway.middleware.ratelimit import TokenBucketRateLimiter
+
+    monkeypatch.setattr(settings, "redis_fail_closed", True)
+    # Close connection and point client to an unreachable port to simulate outage
+    await shared_redis.aclose()
+    broken_client = aioredis.from_url(
+        "redis://127.0.0.1:6399/0", socket_timeout=0.2, socket_connect_timeout=0.2
+    )
+    limiter = TokenBucketRateLimiter(broken_client)
+    try:
+        with pytest.raises((OSError, aioredis.RedisError, RuntimeError)):
+            await limiter.check_rate_limit(key_id=8888, rpm=60, burst=10)
+    finally:
+        await broken_client.aclose()

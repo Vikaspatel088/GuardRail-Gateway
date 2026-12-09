@@ -110,9 +110,7 @@ HOMOGLYPH_MAP: dict[str, str] = {
     "．": ".",
 }
 
-BASE64_PATTERN = re.compile(
-    r"(?:[A-Za-z0-9+/]{4}){3,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})"
-)
+BASE64_PATTERN = re.compile(r"\b[A-Za-z0-9+/_-]{16,}={0,2}\b")
 HEX_PATTERN = re.compile(r"\b(?:0x)?[0-9a-fA-F]{16,}\b")
 
 
@@ -161,16 +159,16 @@ class NormalizationResult:
         return start, end
 
 
-def normalize_text(text: str) -> NormalizationResult:
+def normalize_text(text: str, *, casefold: bool = True) -> NormalizationResult:
     """Produce normalized string while maintaining an index-by-index mapping to original text.
 
     Steps:
     1. Scan character-by-character from original text.
-    2. Fast path: if text is purely ASCII, return lowercased text with identity mapping.
+    2. Fast path: if text is purely ASCII, return lowercased (or original if casefold=False) text with identity mapping.
     3. Skip zero-width and bidi control codepoints.
     4. Apply homoglyph substitution.
     5. Apply NFKC decomposition/composition.
-    6. Case-fold (lowercase).
+    6. Case-fold (lowercase) when casefold=True.
     7. Record source index for every emitted normalized character.
     """
     if not text:
@@ -180,7 +178,7 @@ def normalize_text(text: str) -> NormalizationResult:
     if text.isascii():
         return NormalizationResult(
             original_text=text,
-            normalized_text=text.lower(),
+            normalized_text=text.lower() if casefold else text,
             norm_to_orig=None,
         )
 
@@ -191,22 +189,22 @@ def normalize_text(text: str) -> NormalizationResult:
         cp = ord(char)
         if cp < 128:
             # Fast ASCII path
-            norm_chars.append(char.lower())
+            norm_chars.append(char.lower() if casefold else char)
             norm_to_orig.append(orig_idx)
             continue
 
-        if cp in STRIP_CODEPOINTS:
-            # Strip zero-width and bidi control codes; do not emit into normalized stream
+        if cp in STRIP_CODEPOINTS or (0x0300 <= cp <= 0x036F):
+            # Strip zero-width, bidi control codes, and Latin combining diacritics
             continue
 
-        # Homoglyph lookup
-        char = HOMOGLYPH_MAP.get(char, char)
+        # NFKD decomposition strips combining accents (e.g. é -> e + U+0301) -> drop diacritics -> NFKC -> homoglyphs
+        decomposed = unicodedata.normalize("NFKD", char)
+        filtered_chars = "".join(c for c in decomposed if not (0x0300 <= ord(c) <= 0x036F))
+        recomposed = unicodedata.normalize("NFKC", filtered_chars)
+        folded_homoglyphs = "".join(HOMOGLYPH_MAP.get(c, c) for c in recomposed)
 
-        # NFKC normalization
-        decomposed = unicodedata.normalize("NFKC", char)
-
-        # Case-fold
-        folded = decomposed.casefold()
+        # Case-fold when requested (PII secret checks preserve case for uppercase prefixes like AKIA)
+        folded = folded_homoglyphs.casefold() if casefold else folded_homoglyphs
 
         # Emit folded characters, each referencing this orig_idx
         for c in folded:
@@ -228,13 +226,17 @@ def extract_decoded_payloads(text: str, max_bytes: int = 10_240) -> list[tuple[s
     """
     results: list[tuple[str, str, int, int]] = []
 
-    # 1. Base64 scanning
+    # 1. Base64 scanning (supports standard and unpadded/URL-safe Base64)
     for match in BASE64_PATTERN.finditer(text):
         blob = match.group()
-        if len(blob) > max_bytes:
+        if len(blob) > max_bytes or len(blob) % 4 == 1:
             continue
+        padded = blob + ("=" * ((4 - len(blob) % 4) % 4))
         try:
-            raw = base64.b64decode(blob, validate=True)
+            if "-" in padded or "_" in padded:
+                raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+            else:
+                raw = base64.b64decode(padded, validate=True)
             # Only process if decodes to printable UTF-8 string
             decoded = raw.decode("utf-8")
             if any(c.isalnum() for c in decoded) and all(

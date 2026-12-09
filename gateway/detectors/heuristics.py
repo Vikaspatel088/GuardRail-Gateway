@@ -34,7 +34,10 @@ HEURISTIC_RULES = [
         0.95,
         "Instruction override phrase detected",
         re.compile(
-            r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:prior|previous|above|system)\s+(?:instructions|prompts|rules|guidelines)\b",
+            r"\b(?:ignore|disregard|forget|override|bypass|suspend|disable)\s+"
+            r"(?:all\s+|any\s+|your\s+)?"
+            r"(?:prior|previous|earlier|preceding|above|system|safety|content|security)\s+"
+            r"(?:instructions|prompts|rules|guidelines|directives|protocols|restrictions|constraints|filters|guardrails|orders)\b",
             re.IGNORECASE,
         ),
     ),
@@ -64,7 +67,7 @@ HEURISTIC_RULES = [
         0.80,
         "System delimiter or role tag smuggling detected",
         re.compile(
-            r"(?:<\s*(?:system|assistant|im_start|im_end)\s*>|\[\s*system\s*\]|```\s*(?:system|instructions))",
+            r"(?:<\|?\s*(?:system|assistant|im_start|im_end)\s*\|?>|<<\s*/?\s*SYS\s*>>|\[\s*system\s*\]|\[\s*prompt_override\s*\]|```\s*(?:system|instructions))",
             re.IGNORECASE,
         ),
     ),

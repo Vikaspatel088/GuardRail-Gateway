@@ -1,13 +1,17 @@
 """GuardRail Gateway main FastAPI application."""
 
+import contextlib
+import hmac
 import json
 import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from typing import Any, Literal
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.responses import Response as PlainResponse
@@ -31,19 +35,31 @@ from gateway.metrics import (
 )
 from gateway.middleware.auth import authenticate_api_key
 from gateway.middleware.cache import ExactMatchCache
+from gateway.middleware.injection import get_injection_engine
 from gateway.middleware.limits import RequestSecurityMiddleware
+from gateway.middleware.pii import (
+    PIIRedactionContext,
+    PIIRedactionEngine,
+    StreamingPIIRestorer,
+)
 from gateway.middleware.ratelimit import BudgetManager, TokenBucketRateLimiter, calculate_cost
 from gateway.providers.breaker import RedisCircuitBreaker
 from gateway.providers.mock import MockLLMProvider
 from gateway.providers.openai_like import OpenAILikeProvider
 from gateway.providers.router import ResilientRouter
 from gateway.schemas import (
+    ChatCompletionChoice,
     ChatCompletionChunk,
     ChatCompletionChunkChoice,
     ChatCompletionRequest,
+    ChatCompletionResponse,
     ChatDelta,
+    ChatResponseMessage,
     ModelListResponse,
     ModelObject,
+    StreamFunctionCallDelta,
+    StreamToolCallDelta,
+    UsageInfo,
 )
 from gateway.storage import redis as storage_redis
 from gateway.storage.db import check_db_health, get_db, init_db
@@ -77,49 +93,41 @@ gateway_router: ResilientRouter | None = ResilientRouter(
 )
 
 
-async def get_active_rate_limiter() -> TokenBucketRateLimiter | None:
+async def _get_healthy_redis(component: str) -> Any | None:
     try:
         r = await storage_redis.get_redis_client()
         if r is not None and await storage_redis.check_redis_health():
-            return TokenBucketRateLimiter(r)
-    except Exception:
-        pass
+            return r
+    except Exception as exc:
+        logger.debug("Redis unavailable while resolving %s: %s", component, exc)
     return None
+
+
+async def get_active_rate_limiter() -> TokenBucketRateLimiter | None:
+    r = await _get_healthy_redis("rate_limiter")
+    return TokenBucketRateLimiter(r) if r is not None else None
 
 
 async def get_active_budget_manager() -> BudgetManager | None:
-    try:
-        r = await storage_redis.get_redis_client()
-        if r is not None and await storage_redis.check_redis_health():
-            return BudgetManager(r)
-    except Exception:
-        pass
-    return None
+    r = await _get_healthy_redis("budget_manager")
+    return BudgetManager(r) if r is not None else None
 
 
 async def get_active_exact_cache() -> ExactMatchCache | None:
-    try:
-        r = await storage_redis.get_redis_client()
-        if r is not None and await storage_redis.check_redis_health():
-            return ExactMatchCache(r, default_ttl_sec=settings.cache_ttl_seconds)
-    except Exception:
-        pass
-    return None
+    r = await _get_healthy_redis("exact_cache")
+    return ExactMatchCache(r, default_ttl_sec=settings.cache_ttl_seconds) if r is not None else None
 
 
 async def get_active_circuit_breaker() -> RedisCircuitBreaker | None:
-    try:
-        r = await storage_redis.get_redis_client()
-        if r is not None and await storage_redis.check_redis_health():
-            return RedisCircuitBreaker(
-                redis=r,
-                provider_name="primary_mock",
-                failure_threshold=settings.circuit_breaker_failure_threshold,
-                cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
-            )
-    except Exception:
-        pass
-    return None
+    r = await _get_healthy_redis("circuit_breaker")
+    if r is None:
+        return None
+    return RedisCircuitBreaker(
+        redis=r,
+        provider_name="primary_mock",
+        failure_threshold=settings.circuit_breaker_failure_threshold,
+        cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+    )
 
 
 def get_active_router() -> ResilientRouter:
@@ -163,6 +171,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from gateway.audit_queue import global_audit_queue
 
     global_audit_queue.start()
+
+    # Initialize shared injection defense engine once at startup
+    get_injection_engine()
 
     # 2. Database initialization
     try:
@@ -235,6 +246,9 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.debug else None,
+    openapi_url=(
+        "/openapi.json" if (settings.debug or settings.gateway_env != "production") else None
+    ),
     redoc_url=None,
 )
 
@@ -246,7 +260,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Accept"],
     expose_headers=["X-Request-ID", "Retry-After"],
 )
@@ -260,6 +274,30 @@ app.include_router(admin_router)
 # ---------------------------------------------------------------------------
 
 
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", "req_unknown")
+    errors = exc.errors()
+    first_err = errors[0] if errors else {}
+    loc = first_err.get("loc", ())
+    param = ".".join(str(p) for p in loc if p != "body") if loc else None
+    msg = first_err.get("msg", "Invalid request payload.")
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "message": f"Invalid request: {msg}",
+                "type": "invalid_request_error",
+                "param": param or None,
+                "code": "validation_error",
+            }
+        },
+        headers={"X-Request-ID": request_id},
+    )
+
+
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
     request_id = getattr(request.state, "request_id", "req_unknown")
@@ -269,6 +307,8 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
 
     if isinstance(exc.detail, dict) and "error" in exc.detail:
         error_content = exc.detail
+        if isinstance(error_content.get("error"), dict):
+            error_content["error"].setdefault("param", None)
     else:
         error_content = {
             "error": {
@@ -342,7 +382,7 @@ async def get_metrics(request: Request) -> PlainResponse:
     if settings.metrics_auth_required:
         auth_hdr = request.headers.get("authorization", "")
         token = auth_hdr.replace("Bearer ", "").strip() if "Bearer " in auth_hdr else ""
-        if not settings.admin_token or token != settings.admin_token:
+        if not settings.admin_token or not hmac.compare_digest(token, settings.admin_token):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Authentication required to view /metrics",
@@ -354,8 +394,8 @@ async def get_metrics(request: Request) -> PlainResponse:
             state = await primary_circuit_breaker.get_state()
             state_val = 0 if state == "closed" else (1 if state == "open" else 2)
             CIRCUIT_BREAKER_STATE.labels(provider="primary_mock").set(state_val)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Unable to read circuit breaker state for /metrics: %s", exc)
 
     content, content_type = export_metrics()
     return PlainResponse(content=content, media_type=content_type)
@@ -366,11 +406,254 @@ async def get_metrics(request: Request) -> PlainResponse:
 # ---------------------------------------------------------------------------
 
 
+class StreamChunkProcessor:
+    """Processes OpenAI SSE chunks across multiple choices and tool calls with isolated PII buffers."""
+
+    def __init__(self, context: PIIRedactionContext | None, include_usage: bool) -> None:
+        self.context = context
+        self.include_usage = include_usage
+        self.content_restorers: dict[int, StreamingPIIRestorer] = {}
+        self.tool_restorers: dict[tuple[int, int], StreamingPIIRestorer] = {}
+        self.flushed_choices: set[int] = set()
+
+    def _content_restorer(self, choice_idx: int) -> StreamingPIIRestorer:
+        if self.context is None:
+            raise RuntimeError("PIIRedactionContext is required for content restoration")
+        if choice_idx not in self.content_restorers:
+            self.content_restorers[choice_idx] = StreamingPIIRestorer(self.context)
+        return self.content_restorers[choice_idx]
+
+    def _tool_restorer(self, choice_idx: int, tc_idx: int) -> StreamingPIIRestorer:
+        if self.context is None:
+            raise RuntimeError("PIIRedactionContext is required for tool argument restoration")
+        key = (choice_idx, tc_idx)
+        if key not in self.tool_restorers:
+            self.tool_restorers[key] = StreamingPIIRestorer(self.context)
+        return self.tool_restorers[key]
+
+    def process_chunk(self, chunk: ChatCompletionChunk) -> list[ChatCompletionChunk]:
+        chunk_usage = chunk.usage if self.include_usage else None
+
+        if not chunk.choices:
+            if chunk_usage is not None:
+                return [chunk.model_copy(update={"usage": chunk_usage})]
+            return []
+
+        if self.context is None:
+            return [chunk.model_copy(update={"usage": chunk_usage})]
+
+        emitted: list[ChatCompletionChunk] = []
+        delta_choices: list[ChatCompletionChunkChoice] = []
+        pre_finish_flush_choices: list[ChatCompletionChunkChoice] = []
+        finish_choices: list[ChatCompletionChunkChoice] = []
+
+        for ch in chunk.choices:
+            restored_content: str | None = None
+            if ch.delta.content:
+                piece = self._content_restorer(ch.index).feed(ch.delta.content)
+                if piece:
+                    restored_content = piece
+
+            restored_tool_calls: list[StreamToolCallDelta] | None = None
+            if ch.delta.tool_calls:
+                tc_out: list[StreamToolCallDelta] = []
+                for tc in ch.delta.tool_calls:
+                    if tc.function and tc.function.arguments is not None:
+                        restored_args = self._tool_restorer(ch.index, tc.index).feed(
+                            tc.function.arguments
+                        )
+                        has_meta = (
+                            tc.id is not None or tc.type is not None or tc.function.name is not None
+                        )
+                        if restored_args or has_meta or tc.function.arguments == "":
+                            arg_val = (
+                                restored_args
+                                if (restored_args or tc.function.arguments == "")
+                                else None
+                            )
+                            tc_out.append(
+                                StreamToolCallDelta(
+                                    index=tc.index,
+                                    id=tc.id,
+                                    type=tc.type,
+                                    function=StreamFunctionCallDelta(
+                                        name=tc.function.name,
+                                        arguments=arg_val,
+                                    ),
+                                )
+                            )
+                    else:
+                        tc_out.append(tc)
+                if tc_out:
+                    restored_tool_calls = tc_out
+
+            if (
+                ch.delta.role is not None
+                or restored_content is not None
+                or restored_tool_calls is not None
+            ):
+                delta_choices.append(
+                    ChatCompletionChunkChoice(
+                        index=ch.index,
+                        delta=ChatDelta(
+                            role=ch.delta.role,
+                            content=restored_content,
+                            tool_calls=restored_tool_calls,
+                        ),
+                        finish_reason=None,
+                    )
+                )
+
+            if ch.finish_reason is not None:
+                self.flushed_choices.add(ch.index)
+                tail_content = self._content_restorer(ch.index).flush()
+                tail_tools: list[StreamToolCallDelta] = []
+                for (c_idx, tc_idx), tc_restorer in sorted(self.tool_restorers.items()):
+                    if c_idx == ch.index:
+                        arg_tail = tc_restorer.flush()
+                        if arg_tail:
+                            tail_tools.append(
+                                StreamToolCallDelta(
+                                    index=tc_idx,
+                                    function=StreamFunctionCallDelta(arguments=arg_tail),
+                                )
+                            )
+                if tail_content or tail_tools:
+                    pre_finish_flush_choices.append(
+                        ChatCompletionChunkChoice(
+                            index=ch.index,
+                            delta=ChatDelta(
+                                content=tail_content or None,
+                                tool_calls=tail_tools or None,
+                            ),
+                            finish_reason=None,
+                        )
+                    )
+                finish_choices.append(
+                    ChatCompletionChunkChoice(
+                        index=ch.index,
+                        delta=ChatDelta(),
+                        finish_reason=ch.finish_reason,
+                    )
+                )
+
+        if delta_choices:
+            emitted.append(
+                ChatCompletionChunk(
+                    id=chunk.id,
+                    created=chunk.created,
+                    model=chunk.model,
+                    choices=delta_choices,
+                    usage=chunk_usage if not finish_choices else None,
+                )
+            )
+        if pre_finish_flush_choices:
+            emitted.append(
+                ChatCompletionChunk(
+                    id=chunk.id,
+                    created=chunk.created,
+                    model=chunk.model,
+                    choices=pre_finish_flush_choices,
+                )
+            )
+        if finish_choices:
+            emitted.append(
+                ChatCompletionChunk(
+                    id=chunk.id,
+                    created=chunk.created,
+                    model=chunk.model,
+                    choices=finish_choices,
+                    usage=chunk_usage,
+                )
+            )
+        elif chunk_usage is not None and not emitted:
+            emitted.append(chunk.model_copy(update={"usage": chunk_usage}))
+
+        return emitted
+
+    def flush_remaining(
+        self, stream_id: str, stream_created: int, stream_model: str
+    ) -> list[ChatCompletionChunk]:
+        """Flush any buffered text or tool arguments for choices that lacked finish_reason."""
+        if self.context is None:
+            return []
+        all_choice_indices = sorted(
+            set(self.content_restorers.keys()) | {c_idx for (c_idx, _) in self.tool_restorers}
+        )
+        flush_choices: list[ChatCompletionChunkChoice] = []
+        for c_idx in all_choice_indices:
+            if c_idx in self.flushed_choices:
+                continue
+            tail_content = (
+                self.content_restorers[c_idx].flush() if c_idx in self.content_restorers else ""
+            )
+            tail_tools: list[StreamToolCallDelta] = []
+            for (tc_c_idx, tc_idx), tc_restorer in sorted(self.tool_restorers.items()):
+                if tc_c_idx == c_idx:
+                    arg_tail = tc_restorer.flush()
+                    if arg_tail:
+                        tail_tools.append(
+                            StreamToolCallDelta(
+                                index=tc_idx,
+                                function=StreamFunctionCallDelta(arguments=arg_tail),
+                            )
+                        )
+            if tail_content or tail_tools:
+                flush_choices.append(
+                    ChatCompletionChunkChoice(
+                        index=c_idx,
+                        delta=ChatDelta(
+                            content=tail_content or None,
+                            tool_calls=tail_tools or None,
+                        ),
+                        finish_reason=None,
+                    )
+                )
+        if not flush_choices:
+            return []
+        return [
+            ChatCompletionChunk(
+                id=stream_id,
+                created=stream_created,
+                model=stream_model,
+                choices=flush_choices,
+            )
+        ]
+
+
+def _restore_response_pii(
+    response: ChatCompletionResponse,
+    pii_engine: PIIRedactionEngine,
+    pii_context: PIIRedactionContext,
+) -> None:
+    """Restore request-scoped PII in non-streaming completion choices and tool call arguments."""
+    for choice in response.choices:
+        if choice.message.content:
+            choice.message.content = pii_engine.restore_text(choice.message.content, pii_context)
+        if choice.message.tool_calls:
+            for tc in choice.message.tool_calls:
+                if tc.function.arguments:
+                    tc.function.arguments = pii_engine.restore_text(
+                        tc.function.arguments, pii_context
+                    )
+
+
 @app.get("/v1/models", response_model=ModelListResponse, tags=["openai"])
 async def list_models(
     api_key: ApiKey = Depends(authenticate_api_key),
 ) -> ModelListResponse:
     """Return available LLM models supported by the gateway."""
+    if settings.redis_fail_closed and not await storage_redis.check_redis_health():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": {
+                    "message": "Rate limiting and revocation state service unavailable. Request rejected (fail-closed).",
+                    "type": "service_unavailable",
+                    "code": "redis_unavailable",
+                }
+            },
+        )
     data = [ModelObject(id=m) for m in SUPPORTED_MODELS]
     return ModelListResponse(data=data)
 
@@ -388,12 +671,75 @@ async def chat_completions(
     overhead_start = time.perf_counter()
     pipeline_decisions: list[str] = ["auth"]
 
+    active_bm: BudgetManager | None = None
+    budget_reserved = False
+    reserved_cost = 0.0
+    budget_reconciled = False
+    audit_recorded = False
+
+    async def _reconcile_reserved_budget(actual_cost: float = 0.0) -> None:
+        nonlocal budget_reconciled, reserved_cost
+        if (
+            budget_reserved
+            and not budget_reconciled
+            and active_bm is not None
+            and reserved_cost > 0.0
+        ):
+            budget_reconciled = True
+            cost_to_release = reserved_cost
+            reserved_cost = 0.0
+            try:
+                await active_bm.reconcile_budget(api_key, db, cost_to_release, actual_cost)
+            except Exception as cleanup_err:
+                logger.warning("Budget reconciliation error: %s", cleanup_err)
+
+    async def _record_rejection_audit(
+        status_code: int,
+        decision_label: str,
+        error_code: str,
+        provider: str = "none",
+        pii_counts: dict[str, int] | None = None,
+        injection_score: float | None = None,
+    ) -> None:
+        nonlocal audit_recorded
+        if audit_recorded:
+            return
+        audit_recorded = True
+        pipeline_decisions.append(decision_label)
+        total_ms = (time.perf_counter() - start_time) * 1000.0
+        overhead_ms = (time.perf_counter() - overhead_start) * 1000.0
+        try:
+            await record_request_audit(
+                session=db,
+                request_id=request_id,
+                key_id=api_key.id,
+                model=payload.model,
+                provider=provider,
+                status_code=status_code,
+                decisions={
+                    "pipeline": list(pipeline_decisions),
+                    "key_prefix": api_key.key_prefix,
+                },
+                injection_score=injection_score,
+                pii_counts=pii_counts or {},
+                cache_status="bypass",
+                prompt_tokens=0,
+                completion_tokens=0,
+                cost_usd=0.0,
+                latency_ms=total_ms,
+                overhead_ms=overhead_ms,
+                error_code=error_code,
+            )
+        except Exception as audit_err:
+            logger.warning("Failed to record rejection audit log: %s", audit_err)
+
     # 1. Model allow-list verification
     if (
         api_key.allowed_models
         and "*" not in api_key.allowed_models
         and payload.model not in api_key.allowed_models
     ):
+        await _record_rejection_audit(403, "model_not_allowed", "model_not_allowed")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -407,6 +753,7 @@ async def chat_completions(
 
     # 2. Request limits validation
     if len(payload.messages) > settings.max_messages_count:
+        await _record_rejection_audit(400, "blocked_limits", "max_messages_exceeded")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -419,6 +766,7 @@ async def chat_completions(
         )
 
     if payload.max_tokens and payload.max_tokens > settings.max_requested_tokens:
+        await _record_rejection_audit(400, "blocked_limits", "max_tokens_exceeded")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -432,9 +780,17 @@ async def chat_completions(
     pipeline_decisions.append("limits")
 
     # 3. Rate Limit & Budget Check (Atomic Redis Lua)
-    # Fail closed check: if Redis is unavailable and redis_fail_closed is True -> HTTP 503
+    # Single Redis health check per request (avoids redundant PING probes)
     redis_available = await storage_redis.check_redis_health()
-    if not redis_available and settings.redis_fail_closed:
+    redis_conn = None
+    if redis_available:
+        try:
+            redis_conn = await storage_redis.get_redis_client()
+        except Exception as exc:
+            logger.warning("Failed to obtain Redis client after health check: %s", exc)
+            redis_conn = None
+    if (not redis_available or redis_conn is None) and settings.redis_fail_closed:
+        await _record_rejection_audit(503, "redis_unavailable", "redis_unavailable")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
@@ -446,20 +802,29 @@ async def chat_completions(
             },
         )
 
-    active_rl = await get_active_rate_limiter()
-    active_bm = await get_active_budget_manager()
-    active_cache = await get_active_exact_cache()
-    active_cb = await get_active_circuit_breaker()
+    active_rl: TokenBucketRateLimiter | None = None
+    active_cache: ExactMatchCache | None = None
+    active_cb: RedisCircuitBreaker | None = None
+    if redis_available and redis_conn is not None:
+        active_rl = TokenBucketRateLimiter(redis_conn)
+        active_bm = BudgetManager(redis_conn)
+        active_cache = ExactMatchCache(redis_conn, default_ttl_sec=settings.cache_ttl_seconds)
+        active_cb = RedisCircuitBreaker(
+            redis=redis_conn,
+            provider_name="primary_mock",
+            failure_threshold=settings.circuit_breaker_failure_threshold,
+            cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+        )
+
     router = get_active_router()
     if active_cb and router.circuit_breaker is None:
         router.circuit_breaker = active_cb
 
-    reserved_cost = 0.0
     estimated_tokens = sum(len(str(m.content).split()) for m in payload.messages) + (
         payload.max_tokens or 50
     )
 
-    if active_rl and redis_available:
+    if active_rl is not None:
         try:
             allowed, remaining, retry_after = await active_rl.check_rate_limit(
                 key_id=api_key.id,
@@ -473,6 +838,7 @@ async def chat_completions(
                     provider="none",
                     decision="blocked_rate_limit",
                 ).inc()
+                await _record_rejection_audit(429, "blocked_rate_limit", "rate_limit_exceeded")
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     headers={"Retry-After": str(retry_after)},
@@ -489,19 +855,21 @@ async def chat_completions(
             raise
         except Exception as exc:
             if settings.redis_fail_closed:
+                await _record_rejection_audit(503, "redis_unavailable", "redis_unavailable")
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail={
                         "error": {
                             "message": "Rate limit check failed (fail-closed).",
                             "type": "service_unavailable",
+                            "code": "redis_unavailable",
                         }
                     },
                 ) from exc
 
-    if active_bm and redis_available:
+    if active_bm is not None:
         try:
-            approved, current_spend, reserved_cost = await active_bm.pre_reserve_budget(
+            approved, current_spend, est_reserved_cost = await active_bm.pre_reserve_budget(
                 key=api_key,
                 estimated_tokens=estimated_tokens,
                 db=db,
@@ -513,6 +881,7 @@ async def chat_completions(
                     provider="none",
                     decision="blocked_budget",
                 ).inc()
+                await _record_rejection_audit(429, "blocked_budget", "monthly_budget_exceeded")
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail={
@@ -523,17 +892,21 @@ async def chat_completions(
                         }
                     },
                 )
+            budget_reserved = True
+            reserved_cost = est_reserved_cost
             pipeline_decisions.append("budget_reserved")
         except HTTPException:
             raise
         except Exception as exc:
             if settings.redis_fail_closed:
+                await _record_rejection_audit(503, "redis_unavailable", "redis_unavailable")
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail={
                         "error": {
                             "message": "Budget check failed (fail-closed).",
                             "type": "service_unavailable",
+                            "code": "redis_unavailable",
                         }
                     },
                 ) from exc
@@ -542,11 +915,8 @@ async def chat_completions(
     # [PIPELINE STAGE 4: PII REDACTION & SCAN LENGTH CAP]
     # Redaction runs BEFORE cache lookup so raw PII is never stored in cache.
     # -----------------------------------------------------------------------
-    from gateway.middleware.injection import InjectionDefenseEngine
-    from gateway.middleware.pii import PIIRedactionContext, PIIRedactionEngine
-
     pii_engine = PIIRedactionEngine()
-    injection_engine = InjectionDefenseEngine()
+    injection_engine = get_injection_engine()
     pii_context = PIIRedactionContext()
 
     # Max single-message character length cap for safe scanning (default: 64,000 chars)
@@ -565,6 +935,8 @@ async def chat_completions(
                 provider="none",
                 decision="blocked_length_cap",
             ).inc()
+            await _reconcile_reserved_budget(0.0)
+            await _record_rejection_audit(400, "blocked_length_cap", "message_length_exceeded")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -599,6 +971,16 @@ async def chat_completions(
                 ):
                     p_text = part["text"]
                     if len(p_text) > MAX_SCAN_CHAR_LEN:
+                        REQUESTS_TOTAL.labels(
+                            status_code="400",
+                            key_prefix=api_key.key_prefix,
+                            provider="none",
+                            decision="blocked_length_cap",
+                        ).inc()
+                        await _reconcile_reserved_budget(0.0)
+                        await _record_rejection_audit(
+                            400, "blocked_length_cap", "message_length_exceeded"
+                        )
                         raise HTTPException(
                             status_code=status.HTTP_400_BAD_REQUEST,
                             detail={
@@ -613,6 +995,7 @@ async def chat_completions(
                         p_text,
                         pii_context,
                         mode=api_key.pii_mode,  # type: ignore[arg-type]
+                        type_config=api_key.pii_type_config,
                     )
                     all_pii_matches.extend(p_matches)
                     redacted_parts.append({**part, "text": p_redacted})
@@ -626,10 +1009,32 @@ async def chat_completions(
             for tc in updated_msg.tool_calls:
                 tc_args = tc.function.arguments
                 if isinstance(tc_args, str):
+                    if len(tc_args) > MAX_SCAN_CHAR_LEN:
+                        REQUESTS_TOTAL.labels(
+                            status_code="400",
+                            key_prefix=api_key.key_prefix,
+                            provider="none",
+                            decision="blocked_length_cap",
+                        ).inc()
+                        await _reconcile_reserved_budget(0.0)
+                        await _record_rejection_audit(
+                            400, "blocked_length_cap", "message_length_exceeded"
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail={
+                                "error": {
+                                    "message": "Tool call arguments exceed scan length cap.",
+                                    "type": "invalid_request_error",
+                                    "code": "message_length_exceeded",
+                                }
+                            },
+                        )
                     r_args, tc_matches = pii_engine.redact_text(
                         tc_args,
                         pii_context,
                         mode=api_key.pii_mode,  # type: ignore[arg-type]
+                        type_config=api_key.pii_type_config,
                     )
                     all_pii_matches.extend(tc_matches)
                     new_func = tc.function.model_copy(update={"arguments": r_args})
@@ -640,13 +1045,24 @@ async def chat_completions(
 
         redacted_messages.append(updated_msg)
 
-    if api_key.pii_mode == "block" and all_pii_matches:
+    type_cfg = api_key.pii_type_config or {}
+    if any(type_cfg.get(m.pii_type, api_key.pii_mode) == "block" for m in all_pii_matches):
+        blocked_pii_counts: dict[str, int] = {}
+        for m in all_pii_matches:
+            blocked_pii_counts[m.pii_type] = blocked_pii_counts.get(m.pii_type, 0) + 1
         REQUESTS_TOTAL.labels(
             status_code="400",
             key_prefix=api_key.key_prefix,
             provider="none",
             decision="blocked_pii",
         ).inc()
+        await _reconcile_reserved_budget(0.0)
+        await _record_rejection_audit(
+            400,
+            "blocked_pii",
+            "pii_detected",
+            pii_counts=blocked_pii_counts,
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -677,6 +1093,14 @@ async def chat_completions(
             provider="none",
             decision="blocked_injection",
         ).inc()
+        await _reconcile_reserved_budget(0.0)
+        await _record_rejection_audit(
+            400,
+            "blocked_injection",
+            "prompt_injection_detected",
+            pii_counts=pii_context.detected_counts,
+            injection_score=max_injection_score,
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -693,9 +1117,15 @@ async def chat_completions(
         pipeline_decisions.append("injection_ok")
 
     # 6. Cache Lookup (Exact-Match Cache)
-    # Disabled by default until Day 3 PII engine is active.
     if settings.cache_enabled and active_cache and redis_available:
-        cached_resp = await active_cache.get(key_id=api_key.id, request=payload)
+        cached_resp = await active_cache.get(
+            key_id=api_key.id,
+            request=payload,
+            pii_mode=api_key.pii_mode,
+            pii_type_config=api_key.pii_type_config,
+            restore_pii=api_key.restore_pii,
+            pii_context=pii_context,
+        )
         if cached_resp:
             overhead_ms = (time.perf_counter() - overhead_start) * 1000.0
             total_duration_ms = (time.perf_counter() - start_time) * 1000.0
@@ -720,37 +1150,56 @@ async def chat_completions(
             LATENCY_OVERHEAD.observe(overhead_ms / 1000.0)
 
             # Reconcile budget (cache hit cost = 0.0)
-            if active_bm:
-                await active_bm.reconcile_budget(api_key, db, reserved_cost, 0.0)
+            await _reconcile_reserved_budget(0.0)
 
             # Audit
-            try:
-                await record_request_audit(
-                    session=db,
-                    request_id=request_id,
-                    key_id=api_key.id,
-                    model=payload.model,
-                    provider="cache",
-                    status_code=200,
-                    decisions={"pipeline": pipeline_decisions, "cache": "hit"},
-                    injection_score=max_injection_score,
-                    pii_counts={},
-                    cache_status="hit",
-                    prompt_tokens=cached_resp.usage.prompt_tokens,
-                    completion_tokens=cached_resp.usage.completion_tokens,
-                    cost_usd=0.0,
-                    latency_ms=total_duration_ms,
-                    overhead_ms=overhead_ms,
-                )
-            except Exception as audit_err:
-                logger.warning("Audit error on cache hit: %s", audit_err)
+            if not audit_recorded:
+                audit_recorded = True
+                try:
+                    await record_request_audit(
+                        session=db,
+                        request_id=request_id,
+                        key_id=api_key.id,
+                        model=payload.model,
+                        provider="cache",
+                        status_code=200,
+                        decisions={
+                            "pipeline": pipeline_decisions,
+                            "cache": "hit",
+                            "key_prefix": api_key.key_prefix,
+                        },
+                        injection_score=max_injection_score,
+                        pii_counts=pii_context.detected_counts,
+                        cache_status="hit",
+                        prompt_tokens=cached_resp.usage.prompt_tokens,
+                        completion_tokens=cached_resp.usage.completion_tokens,
+                        cost_usd=0.0,
+                        latency_ms=total_duration_ms,
+                        overhead_ms=overhead_ms,
+                    )
+                except Exception as audit_err:
+                    logger.warning("Audit error on cache hit: %s", audit_err)
 
             if payload.stream:
+                include_usage = bool(
+                    payload.stream_options and payload.stream_options.include_usage
+                )
 
                 async def stream_cache_replay() -> AsyncGenerator[str, None]:
                     if active_cache:
-                        async for chunk in active_cache.replay_streaming_cache(cached_resp):
-                            yield f"data: {chunk.model_dump_json()}\n\n"
+                        processor = StreamChunkProcessor(
+                            pii_context if api_key.restore_pii else None,
+                            include_usage=include_usage,
+                        )
+                        async for chunk in active_cache.replay_streaming_cache(
+                            cached_resp, include_usage=include_usage
+                        ):
+                            for out_chunk in processor.process_chunk(chunk):
+                                yield f"data: {out_chunk.model_dump_json(exclude_none=True)}\n\n"
+                        for tail_chunk in processor.flush_remaining(
+                            cached_resp.id, cached_resp.created, cached_resp.model
+                        ):
+                            yield f"data: {tail_chunk.model_dump_json(exclude_none=True)}\n\n"
                         yield "data: [DONE]\n\n"
 
                 return StreamingResponse(
@@ -758,6 +1207,9 @@ async def chat_completions(
                     media_type="text/event-stream",
                     headers={"X-Request-ID": request_id, "X-Cache-Lookup": "HIT"},
                 )
+
+            if api_key.restore_pii:
+                _restore_response_pii(cached_resp, pii_engine, pii_context)
 
             return JSONResponse(
                 status_code=200,
@@ -772,98 +1224,257 @@ async def chat_completions(
     if payload.stream:
         overhead_ms = (time.perf_counter() - overhead_start) * 1000.0
         LATENCY_OVERHEAD.observe(overhead_ms / 1000.0)
+        include_usage = bool(payload.stream_options and payload.stream_options.include_usage)
+
+        stream_iter = router.stream_complete(payload)
+        first_item: tuple[ChatCompletionChunk, str] | None = None
+        try:
+            first_item = await anext(stream_iter)
+        except StopAsyncIteration:
+            first_item = None
+        except TimeoutError as timeout_exc:
+            with contextlib.suppress(Exception):
+                await stream_iter.aclose()
+            REQUESTS_TOTAL.labels(
+                status_code="504",
+                key_prefix=api_key.key_prefix,
+                provider="router",
+                decision="timeout",
+            ).inc()
+            await _reconcile_reserved_budget(0.0)
+            await _record_rejection_audit(
+                504,
+                "upstream_timeout",
+                "upstream_timeout",
+                provider="router",
+                pii_counts=pii_context.detected_counts,
+                injection_score=max_injection_score,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail={
+                    "error": {
+                        "message": "Upstream LLM provider timed out.",
+                        "type": "api_error",
+                        "param": None,
+                        "code": "upstream_timeout",
+                    }
+                },
+            ) from timeout_exc
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                await stream_iter.aclose()
+            REQUESTS_TOTAL.labels(
+                status_code="502",
+                key_prefix=api_key.key_prefix,
+                provider="router",
+                decision="error",
+            ).inc()
+            logger.error("Router streaming startup failure: %s", exc)
+            await _reconcile_reserved_budget(0.0)
+            await _record_rejection_audit(
+                502,
+                "upstream_error",
+                "upstream_error",
+                provider="router",
+                pii_counts=pii_context.detected_counts,
+                injection_score=max_injection_score,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "error": {
+                        "message": "Failed to communicate with LLM provider.",
+                        "type": "api_error",
+                        "param": None,
+                        "code": "upstream_error",
+                    }
+                },
+            ) from exc
 
         async def streaming_generator() -> AsyncGenerator[str, None]:
+            nonlocal audit_recorded
             stream_start = time.perf_counter()
             prompt_tokens_est = sum(len(str(m.content).split()) for m in payload.messages)
-            completion_tokens_count = 0
-            provider_used = "primary"
+            provider_used = first_item[1] if first_item is not None else "primary"
+            if provider_used == "fallback":
+                FALLBACK_TOTAL.labels(
+                    primary_provider="primary", fallback_provider="fallback"
+                ).inc()
+
+            stream_id = first_item[0].id if first_item is not None else f"chatcmpl-{request_id}"
+            stream_created = first_item[0].created if first_item is not None else int(time.time())
+            stream_model = first_item[0].model if first_item is not None else payload.model
+
+            processor = StreamChunkProcessor(
+                pii_context if api_key.restore_pii else None,
+                include_usage=include_usage,
+            )
+            redacted_content_parts: list[str] = []
+            tool_arg_parts: list[str] = []
+            has_delivered_output = False
+            final_finish_reason: (
+                Literal["stop", "length", "tool_calls", "content_filter"] | None
+            ) = None
+            provider_usage: UsageInfo | None = None
+            stream_completed = False
+            stream_errored = False
+
+            async def _iter_chunks() -> AsyncGenerator[tuple[ChatCompletionChunk, str], None]:
+                if first_item is not None:
+                    yield first_item
+                async for item in stream_iter:
+                    yield item
+
             try:
-                if api_key.restore_pii:
+                async for chunk, prov in _iter_chunks():
+                    provider_used = prov
+                    stream_id = chunk.id
+                    stream_created = chunk.created
+                    stream_model = chunk.model
 
-                    async def raw_stream() -> AsyncGenerator[str, None]:
-                        nonlocal provider_used, completion_tokens_count
-                        async for chunk, prov in router.stream_complete(payload):
-                            provider_used = prov
-                            completion_tokens_count += 1
-                            if (
-                                chunk.choices
-                                and chunk.choices[0].delta
-                                and chunk.choices[0].delta.content
-                            ):
-                                yield chunk.choices[0].delta.content
+                    if chunk.usage is not None:
+                        provider_usage = chunk.usage
 
-                    async for restored_piece in pii_engine.restore_streaming(
-                        raw_stream(), pii_context
-                    ):
-                        mock_chunk = ChatCompletionChunk(
-                            id=f"chatcmpl-{request_id}",
-                            created=int(time.time()),
-                            model=payload.model,
-                            choices=[
-                                ChatCompletionChunkChoice(
-                                    index=0,
-                                    delta=ChatDelta(content=restored_piece),
-                                    finish_reason=None,
-                                )
-                            ],
-                        )
-                        yield f"data: {mock_chunk.model_dump_json()}\n\n"
-                else:
-                    async for chunk, prov in router.stream_complete(payload):
-                        provider_used = prov
-                        completion_tokens_count += 1
-                        yield f"data: {chunk.model_dump_json()}\n\n"
+                    for ch in chunk.choices:
+                        if ch.delta.content:
+                            redacted_content_parts.append(ch.delta.content)
+                            has_delivered_output = True
+                        if ch.delta.tool_calls:
+                            has_delivered_output = True
+                            for tc in ch.delta.tool_calls:
+                                if tc.function and tc.function.arguments:
+                                    tool_arg_parts.append(tc.function.arguments)
+                        if ch.finish_reason is not None:
+                            final_finish_reason = ch.finish_reason
+
+                    for out_chunk in processor.process_chunk(chunk):
+                        yield f"data: {out_chunk.model_dump_json(exclude_none=True)}\n\n"
+
+                for tail_chunk in processor.flush_remaining(
+                    stream_id, stream_created, stream_model
+                ):
+                    yield f"data: {tail_chunk.model_dump_json(exclude_none=True)}\n\n"
+
+                stream_completed = True
                 yield "data: [DONE]\n\n"
             except Exception as stream_err:
+                stream_errored = True
                 logger.error("Error during streaming generation: %s", stream_err)
                 err_chunk = {
                     "error": {
                         "message": "Stream interrupted by upstream failure",
                         "type": "api_error",
+                        "param": None,
                         "code": "stream_error",
                     }
                 }
                 yield f"data: {json.dumps(err_chunk)}\n\n"
             finally:
+                with contextlib.suppress(Exception):
+                    await stream_iter.aclose()
+
                 total_duration_ms = (time.perf_counter() - stream_start) * 1000.0
-                actual_cost = calculate_cost(
-                    payload.model, prompt_tokens_est, completion_tokens_count
-                )
-                if active_bm:
-                    try:
-                        await active_bm.reconcile_budget(api_key, db, reserved_cost, actual_cost)
-                    except Exception as b_err:
-                        logger.warning("Budget reconcile error on stream: %s", b_err)
+
+                if provider_usage is not None:
+                    actual_prompt_tokens = provider_usage.prompt_tokens
+                    actual_completion_tokens = provider_usage.completion_tokens
+                    actual_cost = calculate_cost(
+                        payload.model, actual_prompt_tokens, actual_completion_tokens
+                    )
+                elif has_delivered_output:
+                    actual_prompt_tokens = prompt_tokens_est
+                    combined_text = "".join(redacted_content_parts)
+                    if tool_arg_parts:
+                        combined_text = f"{combined_text} {' '.join(tool_arg_parts)}"
+                    actual_completion_tokens = len(combined_text.split())
+                    actual_cost = calculate_cost(
+                        payload.model, actual_prompt_tokens, actual_completion_tokens
+                    )
+                else:
+                    actual_prompt_tokens = 0
+                    actual_completion_tokens = 0
+                    actual_cost = 0.0
+
+                await _reconcile_reserved_budget(actual_cost)
+
+                if (
+                    stream_completed
+                    and not stream_errored
+                    and has_delivered_output
+                    and not tool_arg_parts
+                    and final_finish_reason != "tool_calls"
+                    and settings.cache_enabled
+                    and active_cache is not None
+                    and redis_available
+                    and not active_cache.should_skip_cache(payload)
+                ):
+                    redacted_cached_resp = ChatCompletionResponse(
+                        id=stream_id,
+                        created=stream_created,
+                        model=stream_model,
+                        choices=[
+                            ChatCompletionChoice(
+                                index=0,
+                                message=ChatResponseMessage(
+                                    role="assistant",
+                                    content="".join(redacted_content_parts),
+                                ),
+                                finish_reason=final_finish_reason or "stop",
+                            )
+                        ],
+                        usage=provider_usage
+                        or UsageInfo(
+                            prompt_tokens=actual_prompt_tokens,
+                            completion_tokens=actual_completion_tokens,
+                            total_tokens=actual_prompt_tokens + actual_completion_tokens,
+                        ),
+                    )
+                    await active_cache.set(
+                        key_id=api_key.id,
+                        request=payload,
+                        response=redacted_cached_resp,
+                        pii_mode=api_key.pii_mode,
+                        pii_type_config=api_key.pii_type_config,
+                        restore_pii=api_key.restore_pii,
+                        pii_context=pii_context,
+                    )
 
                 REQUESTS_TOTAL.labels(
                     status_code="200",
                     key_prefix=api_key.key_prefix,
                     provider=provider_used,
-                    decision="allowed_streaming",
+                    decision="stream_error" if stream_errored else "allowed_streaming",
                 ).inc()
                 LATENCY_TOTAL.observe(total_duration_ms / 1000.0)
 
-                try:
-                    await record_request_audit(
-                        session=db,
-                        request_id=request_id,
-                        key_id=api_key.id,
-                        model=payload.model,
-                        provider=provider_used,
-                        status_code=200,
-                        decisions={"pipeline": pipeline_decisions, "provider": provider_used},
-                        injection_score=max_injection_score,
-                        pii_counts={},
-                        cache_status="miss",
-                        prompt_tokens=prompt_tokens_est,
-                        completion_tokens=completion_tokens_count,
-                        cost_usd=actual_cost,
-                        latency_ms=total_duration_ms,
-                        overhead_ms=overhead_ms,
-                    )
-                except Exception as audit_err:
-                    logger.warning("Failed to record streaming audit log: %s", audit_err)
+                if not audit_recorded:
+                    audit_recorded = True
+                    try:
+                        await record_request_audit(
+                            session=db,
+                            request_id=request_id,
+                            key_id=api_key.id,
+                            model=payload.model,
+                            provider=provider_used,
+                            status_code=200,
+                            decisions={
+                                "pipeline": pipeline_decisions,
+                                "provider": provider_used,
+                                "key_prefix": api_key.key_prefix,
+                            },
+                            injection_score=max_injection_score,
+                            pii_counts=pii_context.detected_counts,
+                            cache_status="miss",
+                            prompt_tokens=actual_prompt_tokens,
+                            completion_tokens=actual_completion_tokens,
+                            cost_usd=actual_cost,
+                            latency_ms=total_duration_ms,
+                            overhead_ms=overhead_ms,
+                            error_code="stream_error" if stream_errored else None,
+                        )
+                    except Exception as audit_err:
+                        logger.warning("Failed to record streaming audit log: %s", audit_err)
 
         return StreamingResponse(
             streaming_generator(),
@@ -877,7 +1488,6 @@ async def chat_completions(
         )
 
     # 7B. Non-Streaming Response
-    reconciled = False
     try:
         try:
             completion_response, provider_used, retries = await router.complete(payload)
@@ -894,12 +1504,22 @@ async def chat_completions(
                 provider="router",
                 decision="timeout",
             ).inc()
+            await _reconcile_reserved_budget(0.0)
+            await _record_rejection_audit(
+                504,
+                "upstream_timeout",
+                "upstream_timeout",
+                provider="router",
+                pii_counts=pii_context.detected_counts,
+                injection_score=max_injection_score,
+            )
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                 detail={
                     "error": {
                         "message": "Upstream LLM provider timed out.",
                         "type": "api_error",
+                        "param": None,
                         "code": "upstream_timeout",
                     }
                 },
@@ -912,12 +1532,22 @@ async def chat_completions(
                 decision="error",
             ).inc()
             logger.error("Router execution failure: %s", exc)
+            await _reconcile_reserved_budget(0.0)
+            await _record_rejection_audit(
+                502,
+                "upstream_error",
+                "upstream_error",
+                provider="router",
+                pii_counts=pii_context.detected_counts,
+                injection_score=max_injection_score,
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail={
                     "error": {
                         "message": "Failed to communicate with LLM provider.",
                         "type": "api_error",
+                        "param": None,
                         "code": "upstream_error",
                     }
                 },
@@ -928,7 +1558,15 @@ async def chat_completions(
 
         # Store in Cache if enabled
         if settings.cache_enabled and active_cache and redis_available:
-            await active_cache.set(key_id=api_key.id, request=payload, response=completion_response)
+            await active_cache.set(
+                key_id=api_key.id,
+                request=payload,
+                response=completion_response,
+                pii_mode=api_key.pii_mode,
+                pii_type_config=api_key.pii_type_config,
+                restore_pii=api_key.restore_pii,
+                pii_context=pii_context,
+            )
 
         # Reconcile budget with actual cost
         actual_cost = calculate_cost(
@@ -936,27 +1574,14 @@ async def chat_completions(
             completion_response.usage.prompt_tokens,
             completion_response.usage.completion_tokens,
         )
-        if active_bm:
-            try:
-                await active_bm.reconcile_budget(api_key, db, reserved_cost, actual_cost)
-                reconciled = True
-            except Exception as b_err:
-                logger.warning("Budget reconcile error: %s", b_err)
+        await _reconcile_reserved_budget(actual_cost)
 
         # Restore PII in response if requested by client configuration
         if api_key.restore_pii:
-            for choice in completion_response.choices:
-                if choice.message.content:
-                    choice.message.content = pii_engine.restore_text(
-                        choice.message.content, pii_context
-                    )
+            _restore_response_pii(completion_response, pii_engine, pii_context)
     finally:
         # Guarantee budget is released/reconciled on abnormal exit (e.g. timeout, 502, disconnect)
-        if not reconciled and active_bm and reserved_cost > 0.0:
-            try:
-                await active_bm.reconcile_budget(api_key, db, reserved_cost, 0.0)
-            except Exception as cleanup_err:
-                logger.warning("Abnormal path budget cleanup error: %s", cleanup_err)
+        await _reconcile_reserved_budget(0.0)
 
     # Telemetry metrics
     REQUESTS_TOTAL.labels(
@@ -981,6 +1606,7 @@ async def chat_completions(
                 "pipeline": pipeline_decisions,
                 "provider": provider_used,
                 "retries": retries,
+                "key_prefix": api_key.key_prefix,
             },
             injection_score=max_injection_score,
             pii_counts=pii_context.detected_counts,

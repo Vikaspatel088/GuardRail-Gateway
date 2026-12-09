@@ -14,27 +14,32 @@ class AuthKeyCache:
     ) -> None:
         self.maxsize = maxsize
         self.ttl_seconds = ttl_seconds
-        self._cache: dict[str, tuple[ApiKey, float]] = {}
+        self._cache: dict[str, tuple[ApiKey, float, str | None, int | None]] = {}
 
     def get(self, incoming_hash: str) -> ApiKey | None:
+        entry = self.get_with_version(incoming_hash)
+        return entry[0] if entry is not None else None
+
+    def get_with_version(self, incoming_hash: str) -> tuple[ApiKey, str | None] | None:
         if incoming_hash in self._cache:
-            api_key, expiry = self._cache[incoming_hash]
+            api_key, expiry, version, _ = self._cache[incoming_hash]
             if time.time() < expiry:
-                return api_key
+                return api_key, version
             else:
                 del self._cache[incoming_hash]
         return None
 
-    def put(self, incoming_hash: str, api_key: ApiKey) -> None:
+    def put(self, incoming_hash: str, api_key: ApiKey, version: str | None = None) -> None:
         if len(self._cache) >= self.maxsize:
             # Evict oldest entry (simple FIFO drop)
             oldest_key = next(iter(self._cache))
             del self._cache[oldest_key]
-        self._cache[incoming_hash] = (api_key, time.time() + self.ttl_seconds)
+        key_id = getattr(api_key, "id", None)
+        self._cache[incoming_hash] = (api_key, time.time() + self.ttl_seconds, version, key_id)
 
-    def set(self, incoming_hash: str, api_key: ApiKey) -> None:
+    def set(self, incoming_hash: str, api_key: ApiKey, version: str | None = None) -> None:
         """Alias for put."""
-        self.put(incoming_hash, api_key)
+        self.put(incoming_hash, api_key, version=version)
 
     def invalidate(self, incoming_hash: str | None = None) -> None:
         if incoming_hash:
@@ -43,8 +48,8 @@ class AuthKeyCache:
             self._cache.clear()
 
     def invalidate_by_id(self, key_id: int) -> None:
-        """Invalidate entries matching key_id."""
-        to_delete = [h for h, (k, _) in self._cache.items() if getattr(k, "id", None) == key_id]
+        """Invalidate entries matching key_id without touching ORM descriptors."""
+        to_delete = [h for h, (_, _, _, cached_id) in self._cache.items() if cached_id == key_id]
         for h in to_delete:
             self._cache.pop(h, None)
 

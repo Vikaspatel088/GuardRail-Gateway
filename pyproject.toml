@@ -71,6 +71,7 @@ testpaths = ["tests"]
 python_files = "test_*.py"
 markers = [
     "requires_real_redis: marks tests that require a live Redis instance",
+    "benchmark: marks timing benchmark tests excluded from coverage tracing",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",

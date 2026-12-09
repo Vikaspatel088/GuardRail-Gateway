@@ -9,22 +9,48 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from gateway.config import settings
 from gateway.storage.models import RequestAudit
+
+logger = logging.getLogger(__name__)
 
 # Regular expressions for scrubbing potential secrets from logs
 AUTH_HEADER_REGEX = re.compile(
-    r"(Bearer\s+gr_live_[a-fA-F0-9]+|gr_live_[a-fA-F0-9]{64})", re.IGNORECASE
+    r"(Bearer\s+gr_live_[a-zA-Z0-9_-]+|gr_live_[a-zA-Z0-9_-]{16,})", re.IGNORECASE
+)
+PROVIDER_SECRET_REGEX = re.compile(
+    r"\b(?:sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{30,}|AKIA[0-9A-Z]{16})\b"
 )
 GENERIC_BEARER_REGEX = re.compile(r"Bearer\s+[\w\.\-]+", re.IGNORECASE)
 
 
+def _scrub_secret_text(text: str) -> str:
+    """Redact API keys, provider secrets, and Bearer tokens from a string."""
+    scrubbed = AUTH_HEADER_REGEX.sub("[REDACTED_API_KEY]", text)
+    scrubbed = PROVIDER_SECRET_REGEX.sub("[REDACTED_SECRET]", scrubbed)
+    return GENERIC_BEARER_REGEX.sub("Bearer [REDACTED]", scrubbed)
+
+
+def _scrub_log_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return _scrub_secret_text(val)
+    if isinstance(val, tuple):
+        return tuple(_scrub_log_value(item) for item in val)
+    if isinstance(val, list):
+        return [_scrub_log_value(item) for item in val]
+    if isinstance(val, dict):
+        return {k: _scrub_log_value(v) for k, v in val.items()}
+    return val
+
+
 class LogRedactionFilter(logging.Filter):
-    """Filter that strips authorization headers and sensitive tokens from log messages."""
+    """Filter that strips authorization headers and sensitive tokens from log messages and args."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
-            record.msg = AUTH_HEADER_REGEX.sub("[REDACTED_API_KEY]", record.msg)
-            record.msg = GENERIC_BEARER_REGEX.sub("Bearer [REDACTED]", record.msg)
+            record.msg = _scrub_secret_text(record.msg)
+        if record.args:
+            record.args = _scrub_log_value(record.args)
         return True
 
 
@@ -105,9 +131,36 @@ async def record_request_audit(
         from gateway.feed import TelemetryEvent, global_feed_broadcaster
 
         pipeline_dec = decisions.get("pipeline", [])
-        primary_decision = (
-            pipeline_dec[-1] if isinstance(pipeline_dec, list) and pipeline_dec else "allow"
+        if not isinstance(pipeline_dec, list):
+            pipeline_dec = []
+
+        if status_code == 429:
+            primary_decision = (
+                "budget_exceeded"
+                if (error_code == "monthly_budget_exceeded" or "blocked_budget" in pipeline_dec)
+                else "rate_limited"
+            )
+        elif status_code in (400, 403):
+            primary_decision = "block"
+        elif status_code >= 500 or error_code == "stream_error":
+            primary_decision = "error"
+        elif cache_status == "hit" or "cache_hit" in pipeline_dec:
+            primary_decision = "cached"
+        elif "injection_flagged" in pipeline_dec:
+            primary_decision = "flagged"
+        else:
+            primary_decision = "allow"
+
+        inj_detected = bool(
+            injection_score is not None and injection_score >= settings.classifier_threshold
         )
+        inj_reason = decisions.get("injection_reason") if isinstance(decisions, dict) else None
+        if inj_detected and not inj_reason:
+            inj_reason = (
+                "blocked"
+                if (injection_score or 0.0) >= settings.classifier_threshold_block
+                else "flagged"
+            )
 
         asyncio.create_task(
             global_feed_broadcaster.broadcast(
@@ -120,9 +173,11 @@ async def record_request_audit(
                     status_code=status_code,
                     pii_detected=bool(pii_counts),
                     pii_types=list(pii_counts.keys()) if pii_counts else [],
-                    injection_detected=bool(injection_score and injection_score > 0.5),
-                    injection_confidence=float(injection_score or 0.0),
-                    injection_reason="classifier" if injection_score else None,
+                    injection_detected=inj_detected,
+                    injection_confidence=float(injection_score)
+                    if injection_score is not None
+                    else None,
+                    injection_reason=inj_reason,
                     latency_ms=round(latency_ms, 2),
                     overhead_ms=round(overhead_ms, 2),
                     tokens_prompt=prompt_tokens,
@@ -131,7 +186,7 @@ async def record_request_audit(
                 )
             )
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Live telemetry broadcast skipped: %s", exc)
 
     return audit_entry

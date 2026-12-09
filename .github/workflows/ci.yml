@@ -2,15 +2,21 @@ name: CI Quality Gate
 
 on:
   push:
-    branches: [main]
+    branches: [main, master, "hardening/**", "feat/**", "fix/**"]
   pull_request:
-    branches: [main]
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   lint-and-typecheck:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
@@ -21,14 +27,44 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install ruff mypy bandit pip-audit
-      - name: Ruff Check
+      - name: Ruff Lint Check
         run: ruff check gateway tests
+      - name: Ruff Format Check
+        run: ruff format --check gateway tests
       - name: Mypy Strict Check
         run: mypy gateway
       - name: Bandit SAST Scan
         run: bandit -r gateway -f txt
       - name: Pip Audit CVE Scan
         run: pip-audit
+      - name: Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dashboard-ci:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Install Dashboard Dependencies
+        run: npm ci
+      - name: TypeScript Typecheck
+        run: npx tsc --noEmit
+      - name: Run Vitest Suite
+        run: npm test -- --run
+      - name: Production Vite Build
+        run: npm run build
+      - name: NPM Production Dependency Audit
+        run: npm audit --omit=dev --audit-level=high
 
   test-python-312:
     runs-on: ubuntu-latest
@@ -42,7 +78,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U postgres -d guardrail_gateway"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -66,13 +102,29 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest pytest-asyncio pytest-cov httpx
-      - name: Run Pytest Suite under Python 3.12
+          pip install pytest pytest-asyncio pytest-cov httpx hypothesis openai
+      - name: Verify Postgres & Redis Readiness
+        run: |
+          python -c "import redis; r = redis.from_url('redis://localhost:6379/0', socket_timeout=2); assert r.ping(), 'Redis ping failed'"
+          pg_isready -h localhost -p 5432 -U postgres
+      - name: Run Real Redis Multiprocess & Concurrency Tests (Zero Skips)
         env:
           DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
           REDIS_URL: redis://localhost:6379/0
         run: |
-          pytest tests/ -v --cov=gateway --cov-report=term-missing
+          OUT=$(pytest tests/integration/test_auth_cache_multiprocess.py -v -rs)
+          echo "$OUT"
+          if echo "$OUT" | grep -q "SKIPPED"; then
+            echo "ERROR: Real Redis tests skipped in CI!"
+            exit 1
+          fi
+      - name: Run Full Pytest Suite under Python 3.12
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
+          REDIS_URL: redis://localhost:6379/0
+        run: |
+          pytest tests/ -v --ignore=tests/integration/test_auth_cache_multiprocess.py -m "not benchmark" --cov=gateway --cov-report=term-missing --cov-fail-under=85
+          pytest tests/ -v -m benchmark
 
   docker-compose-smoke:
     runs-on: ubuntu-latest
@@ -80,17 +132,68 @@ jobs:
       - uses: actions/checkout@v4
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-      - name: Build and launch Docker Compose stack
+      - name: Verify Compose Fails Without ADMIN_TOKEN
         run: |
+          if ADMIN_TOKEN= docker compose config --quiet 2>/dev/null; then
+            echo "ERROR: docker compose allowed empty ADMIN_TOKEN"
+            exit 1
+          fi
+      - name: Generate Ephemeral CI Admin Token & Validate Config
+        run: |
+          echo "ADMIN_TOKEN=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+      - name: Validate Compose Config & Launch Stack
+        run: |
+          docker compose config --quiet
           docker compose up -d --build
-      - name: Wait for services and perform readiness check
+      - name: Wait for Services & Verify Security Posture
         run: |
-          sleep 15
-          curl --fail --retry 10 --retry-delay 3 http://localhost:8080/ready
-          curl --fail -X POST http://localhost:8080/v1/chat/completions \
-            -H "Authorization: Bearer gr_live_test_key_0000000000000000" \
+          curl --fail --retry 15 --retry-delay 3 --retry-connrefused http://localhost:8080/ready
+          curl --fail --retry 10 --retry-delay 2 --retry-connrefused http://localhost:3000/healthz
+          # Verify internal DB & Redis ports are NOT published to host
+          if [ -n "$(docker compose port postgres 5432 2>/dev/null)" ]; then echo "Postgres port exposed!"; exit 1; fi
+          if [ -n "$(docker compose port redis 6379 2>/dev/null)" ]; then echo "Redis port exposed!"; exit 1; fi
+          # Verify non-root execution, read-only rootfs, and ALL capabilities dropped
+          test "$(docker exec guardrail-gateway id -u)" != "0"
+          test "$(docker exec guardrail-dashboard id -u)" = "101"
+          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' guardrail-gateway)" = "true"
+          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' guardrail-dashboard)" = "true"
+          docker inspect -f '{{.HostConfig.CapDrop}}' guardrail-gateway | grep -q "ALL"
+          docker inspect -f '{{.HostConfig.CapDrop}}' guardrail-dashboard | grep -q "ALL"
+          # Verify Nginx SPA fallback and security headers
+          SPA_HEADERS=$(curl --fail -s -D - -o /tmp/spa.html http://localhost:3000/nonexistent-spa-route)
+          grep -qi "Content-Security-Policy" <<< "$SPA_HEADERS"
+          grep -qi "X-Frame-Options: DENY" <<< "$SPA_HEADERS"
+          grep -q "<div id=\"root\"" /tmp/spa.html
+          # Verify End-to-End Proxy & Streaming via Dashboard Nginx
+          KEY_JSON=$(curl --fail -s -X POST http://localhost:8080/admin/keys \
+            -H "Authorization: Bearer ${ADMIN_TOKEN}" \
             -H "Content-Type: application/json" \
-            -d '{"model": "gpt-4o", "messages": [{"role": "user", "content": "Ping"}]}' || true
+            -d '{"name":"ci-smoke-key","rate_limit_rpm":60,"burst":10,"monthly_budget_usd":10}')
+          CLIENT_KEY=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["plaintext_key"])' <<< "$KEY_JSON")
+          curl --fail -s -X POST http://localhost:3000/v1/chat/completions \
+            -H "Authorization: Bearer ${CLIENT_KEY}" \
+            -H "Content-Type: application/json" \
+            -d '{"model": "gpt-4o", "stream": true, "messages": [{"role": "user", "content": "Ping"}]}' | grep -q "data: \[DONE\]"
+          curl --fail -s -X POST http://localhost:8080/v1/chat/completions \
+            -H "Authorization: Bearer ${CLIENT_KEY}" \
+            -H "Content-Type: application/json" \
+            -d '{"model": "gpt-4o", "messages": [{"role": "user", "content": "Ping"}]}'
+      - name: Trivy Vulnerability Scan (Gateway Image)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: guardrail-gateway:latest
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - name: Trivy Vulnerability Scan (Dashboard Image)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: guardrail-dashboard:latest
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
       - name: Teardown
         if: always()
         run: docker compose down -v

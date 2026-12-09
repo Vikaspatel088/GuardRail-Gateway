@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ApiKeyItem } from '../types';
+import { ApiKeyItem, CreateKeyResponse } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { Plus, Key, Ban, Check, Copy } from 'lucide-react';
 
@@ -7,7 +7,9 @@ export const KeysView: React.FC = () => {
   const { adminToken } = useAuth();
   const [keys, setKeys] = useState<ApiKeyItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
   const [rateLimitRpm, setRateLimitRpm] = useState(60);
   const [burst, setBurst] = useState(10);
@@ -15,16 +17,28 @@ export const KeysView: React.FC = () => {
   const [createdPlaintext, setCreatedPlaintext] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  const resetModalForm = () => {
+    setNewKeyName('');
+    setRateLimitRpm(60);
+    setBurst(10);
+    setMonthlyBudget(100);
+  };
+
   const fetchKeys = async () => {
     if (!adminToken) return;
+    setError(null);
     try {
       const resp = await fetch('/admin/keys', {
         headers: { Authorization: `Bearer ${adminToken}` },
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        setKeys(data);
+      if (!resp.ok) {
+        setError(`Failed to load API keys (HTTP ${resp.status}).`);
+        return;
       }
+      const data: ApiKeyItem[] = await resp.json();
+      setKeys(data);
+    } catch {
+      setError('Unable to reach gateway while loading API keys.');
     } finally {
       setIsLoading(false);
     }
@@ -36,40 +50,57 @@ export const KeysView: React.FC = () => {
 
   const handleCreateKey = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken) return;
+    if (!adminToken || isSubmitting) return;
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      const resp = await fetch('/admin/keys', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          name: newKeyName,
+          rate_limit_rpm: rateLimitRpm,
+          burst: burst,
+          monthly_budget_usd: monthlyBudget,
+        }),
+      });
 
-    const resp = await fetch('/admin/keys', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
-      },
-      body: JSON.stringify({
-        name: newKeyName,
-        rate_limit_rpm: rateLimitRpm,
-        burst: burst,
-        monthly_budget_usd: monthlyBudget,
-      }),
-    });
-
-    if (resp.ok) {
-      const result = await resp.json();
-      setCreatedPlaintext(result.key);
+      if (!resp.ok) {
+        setError(`Failed to create API key (HTTP ${resp.status}).`);
+        return;
+      }
+      const result: CreateKeyResponse = await resp.json();
+      setCreatedPlaintext(result.plaintext_key);
+      resetModalForm();
       fetchKeys();
+    } catch {
+      setError('Network error while creating API key.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
   const handleRevokeKey = async (id: number) => {
     if (!adminToken) return;
     if (!confirm('Are you sure you want to revoke this API key? This action is permanent.')) return;
+    setError(null);
 
-    const resp = await fetch(`/admin/keys/${id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${adminToken}` },
-    });
+    try {
+      const resp = await fetch(`/admin/keys/${id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
 
-    if (resp.ok) {
+      if (!resp.ok) {
+        setError(`Failed to revoke key (HTTP ${resp.status}).`);
+        return;
+      }
       setKeys((prev) => prev.map((k) => (k.id === id ? { ...k, active: false } : k)));
+    } catch {
+      setError('Network error while revoking key.');
     }
   };
 
@@ -93,6 +124,7 @@ export const KeysView: React.FC = () => {
         </div>
         <button
           onClick={() => {
+            resetModalForm();
             setCreatedPlaintext(null);
             setIsModalOpen(true);
           }}
@@ -102,9 +134,16 @@ export const KeysView: React.FC = () => {
         </button>
       </div>
 
+      {error && (
+        <div role="alert" className="bg-rose-950/60 border border-rose-800 text-rose-300 text-xs rounded-xl px-4 py-2.5">
+          {error}
+        </div>
+      )}
+
       {/* Keys Table */}
       <div className="bg-gray-900 border border-gray-800 rounded-xl overflow-hidden shadow-xl">
-        <table className="w-full text-left text-sm text-gray-300">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm text-gray-300">
           <thead className="bg-gray-950 text-xs uppercase text-gray-400 border-b border-gray-800">
             <tr>
               <th className="px-4 py-3">Key Name</th>
@@ -164,7 +203,8 @@ export const KeysView: React.FC = () => {
               ))
             )}
           </tbody>
-        </table>
+          </table>
+        </div>
       </div>
 
       {/* Creation Modal */}
@@ -190,6 +230,8 @@ export const KeysView: React.FC = () => {
                     <label className="block text-xs font-medium text-gray-400 mb-1">RPM Limit</label>
                     <input
                       type="number"
+                      min={1}
+                      max={100000}
                       value={rateLimitRpm}
                       onChange={(e) => setRateLimitRpm(Number(e.target.value))}
                       className="w-full bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 text-sm text-gray-200"
@@ -199,6 +241,8 @@ export const KeysView: React.FC = () => {
                     <label className="block text-xs font-medium text-gray-400 mb-1">Burst</label>
                     <input
                       type="number"
+                      min={1}
+                      max={10000}
                       value={burst}
                       onChange={(e) => setBurst(Number(e.target.value))}
                       className="w-full bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 text-sm text-gray-200"
@@ -211,6 +255,8 @@ export const KeysView: React.FC = () => {
                   </label>
                   <input
                     type="number"
+                    min={0}
+                    step="0.01"
                     value={monthlyBudget}
                     onChange={(e) => setMonthlyBudget(Number(e.target.value))}
                     className="w-full bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 text-sm text-gray-200"
@@ -219,16 +265,20 @@ export const KeysView: React.FC = () => {
                 <div className="flex justify-end gap-3 pt-4">
                   <button
                     type="button"
-                    onClick={() => setIsModalOpen(false)}
+                    onClick={() => {
+                      resetModalForm();
+                      setIsModalOpen(false);
+                    }}
                     className="px-4 py-2 text-sm text-gray-400 hover:text-gray-200"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="px-4 py-2 text-sm font-medium bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg"
+                    disabled={isSubmitting || !newKeyName.trim()}
+                    className="px-4 py-2 text-sm font-medium bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg disabled:opacity-50"
                   >
-                    Generate Key
+                    {isSubmitting ? 'Generating...' : 'Generate Key'}
                   </button>
                 </div>
               </form>
@@ -246,6 +296,7 @@ export const KeysView: React.FC = () => {
                   <code className="text-xs font-mono text-gray-200 break-all">{createdPlaintext}</code>
                   <button
                     onClick={copyToClipboard}
+                    aria-label="Copy API key"
                     className="ml-2 p-1.5 hover:bg-gray-800 rounded text-gray-400 hover:text-gray-200"
                   >
                     {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}

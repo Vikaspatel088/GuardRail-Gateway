@@ -18,7 +18,9 @@ logger = logging.getLogger(__name__)
 # ARGV[2]: refill_rate_per_sec (rate_limit_rpm / 60.0)
 # ARGV[3]: now (epoch timestamp in seconds)
 # ARGV[4]: requested_tokens (default 1)
-TOKEN_BUCKET_LUA = """
+# Redis Lua script constant name (not a secret)
+TOKEN_BUCKET_LUA = (  # nosec B105
+    """
 local key = KEYS[1]
 local capacity = tonumber(ARGV[1])
 local refill_rate = tonumber(ARGV[2])
@@ -51,6 +53,7 @@ else
     return {0, tokens, retry_after}
 end
 """
+)
 
 # Pricing estimate per 1k tokens in USD for budget checks (default: $0.005 / 1k)
 MODEL_PRICING_PER_1K: dict[str, float] = {

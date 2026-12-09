@@ -136,9 +136,9 @@ def calculate_shannon_entropy(data: str) -> float:
 EMAIL_REGEX = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 
 # Indian Phone & E.164
-# +91 or 0 followed by 10 digits starting with 6-9, or raw 10 digits
-INDIAN_PHONE_REGEX = re.compile(r"(?:\+91[\s-]?)?(?:0)?[6-9]\d{4}[\s-]?\d{5}\b")
-E164_PHONE_REGEX = re.compile(r"\+[1-9]\d{1,14}\b")
+# +91 or 0 followed by 10 digits starting with 6-9, or raw 10 digits (strict boundaries)
+INDIAN_PHONE_REGEX = re.compile(r"(?<![\w+])(?:\+91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}\b(?!-\d)")
+E164_PHONE_REGEX = re.compile(r"(?<![\w+])\+[1-9]\d{6,14}\b(?!-\d)")
 
 # Indian Aadhaar (12 digits, cannot start with 0 or 1)
 AADHAAR_REGEX = re.compile(r"\b[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b")

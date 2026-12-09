@@ -17,8 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from gateway.config import settings
 from gateway.feed import global_feed_broadcaster
 from gateway.middleware.auth import generate_api_key
+from gateway.middleware.ratelimit import calculate_cost
 from gateway.storage.db import get_db
-from gateway.storage.models import AdminEvent, ApiKey, RequestAudit
+from gateway.storage.models import AdminEvent, ApiKey, RequestAudit, SpendMonthly
 
 logger = logging.getLogger(__name__)
 admin_router = APIRouter(prefix="/admin", tags=["admin"])
@@ -203,12 +204,15 @@ async def revoke_key(
     from gateway.storage import redis as storage_redis
 
     global_auth_cache.invalidate(key.key_hash)
+    global_auth_cache.invalidate_by_id(key.id)
     try:
         r = await storage_redis.get_redis_client()
-        if r is not None and await storage_redis.check_redis_health():
+        if r is not None:
             await r.setex(f"revoked_key:{key.id}", 86400, "1")
-    except Exception:
-        pass
+            await r.incr(f"key_version:{key.id}")
+            await r.expire(f"key_version:{key.id}", 86400)
+    except Exception as exc:
+        logger.warning("Failed to propagate Redis revocation for key %d: %s", key.id, exc)
 
     event = AdminEvent(
         action="revoke_key",
@@ -289,6 +293,10 @@ async def update_key(
         key.restore_pii = payload.restore_pii
     if payload.active is not None:
         key.active = payload.active
+        if payload.active is False:
+            key.revoked_at = key.revoked_at or datetime.datetime.now(datetime.UTC)
+        else:
+            key.revoked_at = None
 
     event = AdminEvent(
         action="update_key",
@@ -298,6 +306,24 @@ async def update_key(
     db.add(event)
     await db.commit()
     await db.refresh(key)
+
+    # Immediately invalidate local auth cache and propagate revocation/version markers to Redis
+    from gateway.middleware.auth_cache import global_auth_cache
+    from gateway.storage import redis as storage_redis
+
+    global_auth_cache.invalidate(key.key_hash)
+    global_auth_cache.invalidate_by_id(key.id)
+    try:
+        r = await storage_redis.get_redis_client()
+        if r is not None:
+            if not key.active or key.revoked_at is not None:
+                await r.setex(f"revoked_key:{key.id}", 86400, "1")
+            else:
+                await r.delete(f"revoked_key:{key.id}")
+            await r.incr(f"key_version:{key.id}")
+            await r.expire(f"key_version:{key.id}", 86400)
+    except Exception as exc:
+        logger.warning("Failed to propagate auth cache invalidation for key %d: %s", key.id, exc)
 
     return KeyDetailResponse(
         id=key.id,
@@ -332,6 +358,7 @@ class DryRunRequest(BaseModel):
 
     messages: list[dict[str, Any]]
     pii_mode: str = Field(default="mask")
+    pii_type_config: dict[str, str] = Field(default_factory=dict)
     injection_mode: str = Field(default="block")
 
 
@@ -351,45 +378,88 @@ async def dry_run_pipeline(
     _token: str = Depends(verify_admin_token),
 ) -> DryRunResponse:
     """Evaluate PII redaction and injection detection in dry-run mode without billing or LLM call."""
-    from gateway.middleware.injection import InjectionDefenseEngine
-    from gateway.middleware.pii import PIIRedactionContext, PIIRedactionEngine
-
-    pii_engine = PIIRedactionEngine()
-    injection_engine = InjectionDefenseEngine()
-    context = PIIRedactionContext()
-
     from typing import cast
 
     from gateway.detectors.heuristics import HeuristicMatch
-    from gateway.middleware.pii import PIIMode
+    from gateway.middleware.injection import get_injection_engine
+    from gateway.middleware.pii import PIIMode, PIIRedactionContext, PIIRedactionEngine
+
+    pii_engine = PIIRedactionEngine()
+    injection_engine = get_injection_engine()
+    context = PIIRedactionContext()
+    pii_mode = cast(PIIMode, payload.pii_mode)
 
     redacted_msgs: list[dict[str, Any]] = []
     all_l1_matches: list[HeuristicMatch] = []
+    l2_findings: list[dict[str, Any]] = []
     highest_score = 0.0
 
+    def _scan_text(text_val: str) -> str:
+        nonlocal highest_score
+        redacted_val, _ = pii_engine.redact_text(
+            text_val,
+            context,
+            mode=pii_mode,
+            type_config=payload.pii_type_config,
+        )
+        res = injection_engine.evaluate_text(redacted_val)
+        all_l1_matches.extend(res.l1_matches)
+        if res.score > highest_score:
+            highest_score = res.score
+        if (
+            res.l2_prediction is not None
+            and res.l2_prediction.score >= settings.classifier_threshold
+        ):
+            l2_findings.append(
+                {
+                    "rule_id": "L2_CLASSIFIER",
+                    "severity": float(res.l2_prediction.score),
+                    "reason": f"ML classifier injection confidence {res.l2_prediction.score:.3f}",
+                }
+            )
+        return redacted_val
+
     for msg in payload.messages:
+        updated_msg = dict(msg)
         content = msg.get("content", "")
         if isinstance(content, str):
-            redacted_content, _ = pii_engine.redact_text(
-                content, context, mode=cast(PIIMode, payload.pii_mode)
-            )
-            redacted_msgs.append({**msg, "content": redacted_content})
-            res = injection_engine.evaluate_text(redacted_content)
-            all_l1_matches.extend(res.l1_matches)
-            if res.score > highest_score:
-                highest_score = res.score
-        else:
-            redacted_msgs.append(msg)
+            updated_msg["content"] = _scan_text(content)
+        elif isinstance(content, list):
+            new_parts: list[Any] = []
+            for part in content:
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and isinstance(part.get("text"), str)
+                ):
+                    new_parts.append({**part, "text": _scan_text(part["text"])})
+                else:
+                    new_parts.append(part)
+            updated_msg["content"] = new_parts
 
-    # Use calibrated thresholds (flag 0.50, block 0.85) matching core gateway
-    block_threshold = (
-        settings.classifier_threshold_block
-        if hasattr(settings, "classifier_threshold_block")
-        else 0.85
-    )
-    flag_threshold = (
-        settings.classifier_threshold if hasattr(settings, "classifier_threshold") else 0.50
-    )
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            new_tool_calls: list[Any] = []
+            for tc in tool_calls:
+                if (
+                    isinstance(tc, dict)
+                    and isinstance(tc.get("function"), dict)
+                    and isinstance(tc["function"].get("arguments"), str)
+                ):
+                    new_fn = {
+                        **tc["function"],
+                        "arguments": _scan_text(tc["function"]["arguments"]),
+                    }
+                    new_tool_calls.append({**tc, "function": new_fn})
+                else:
+                    new_tool_calls.append(tc)
+            updated_msg["tool_calls"] = new_tool_calls
+
+        redacted_msgs.append(updated_msg)
+
+    # Use unified thresholds from gateway.config.settings (single source of truth)
+    block_threshold = settings.classifier_threshold_block
+    flag_threshold = settings.classifier_threshold
 
     decision = "allow"
     if payload.injection_mode == "block" and highest_score >= block_threshold:
@@ -397,9 +467,14 @@ async def dry_run_pipeline(
     elif payload.injection_mode in ("block", "flag") and highest_score >= flag_threshold:
         decision = "flagged_injection"
 
-    findings = [
+    findings: list[dict[str, Any]] = [
         {"rule_id": m.rule_id, "severity": m.severity, "reason": m.reason} for m in all_l1_matches
     ]
+    seen_rules = {f["rule_id"] for f in findings}
+    for lf in l2_findings:
+        if lf["rule_id"] not in seen_rules:
+            findings.append(lf)
+            seen_rules.add(lf["rule_id"])
 
     return DryRunResponse(
         redacted_messages=redacted_msgs,
@@ -465,17 +540,55 @@ class RequestLogResponse(BaseModel):
     id: int
     request_id: str
     key_id: int | None
+    key_prefix: str | None = None
     model: str
     provider: str
     status_code: int
+    decision: str | None = None
     decisions: dict[str, Any]
     injection_score: float | None
     pii_counts: dict[str, int]
     cache_status: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
     cost_usd: float
     latency_ms: float
     overhead_ms: float
+    error_code: str | None = None
     created_at: datetime.datetime
+
+
+def _derive_audit_decision(audit: RequestAudit) -> str:
+    """Derive canonical UI/API decision enum from an audit record."""
+    decisions_dict = audit.decisions if isinstance(audit.decisions, dict) else {}
+    raw_reason = str(decisions_dict.get("reason", ""))
+    pipeline_list = decisions_dict.get("pipeline")
+    pipeline = [str(item) for item in pipeline_list] if isinstance(pipeline_list, list) else []
+
+    if audit.status_code == 429:
+        if "budget" in raw_reason or "budget_exceeded" in pipeline:
+            return "budget_exceeded"
+        return "rate_limited"
+    if audit.status_code in (400, 403):
+        return "block"
+    if audit.status_code >= 500 or raw_reason in (
+        "upstream_error",
+        "upstream_timeout",
+        "stream_error",
+    ):
+        return "error"
+    if audit.cache_status == "hit":
+        return "cached"
+    if (
+        "injection_flagged" in pipeline
+        or "flagged_injection" in pipeline
+        or (
+            audit.injection_score is not None
+            and audit.injection_score >= settings.classifier_threshold
+        )
+    ):
+        return "flagged"
+    return "allow"
 
 
 @admin_router.get("/feed")
@@ -539,7 +652,7 @@ async def get_gateway_stats(
     total_requests = (await db.execute(total_req_stmt)).scalar() or 0
 
     blocked_stmt = select(func.count(RequestAudit.id)).where(
-        RequestAudit.status_code.in_([400, 429])
+        RequestAudit.status_code.in_([400, 403, 429])
     )
     blocked_requests = (await db.execute(blocked_stmt)).scalar() or 0
 
@@ -548,10 +661,20 @@ async def get_gateway_stats(
     cost_stmt = select(func.sum(RequestAudit.cost_usd))
     total_cost_usd = (await db.execute(cost_stmt)).scalar() or 0.0
 
-    cache_hit_stmt = select(func.count(RequestAudit.id)).where(RequestAudit.cache_status == "hit")
-    cache_hits = (await db.execute(cache_hit_stmt)).scalar() or 0
-    # Estimated cost saved: ~0.003 USD per cached LLM completion
-    estimated_cost_saved_usd = cache_hits * 0.003
+    cached_rows_stmt = select(
+        RequestAudit.model,
+        RequestAudit.prompt_tokens,
+        RequestAudit.completion_tokens,
+    ).where(RequestAudit.cache_status == "hit")
+    cached_rows = (await db.execute(cached_rows_stmt)).all()
+    estimated_cost_saved_usd = sum(
+        calculate_cost(
+            row_model,
+            int(row_prompt_tokens or 0),
+            int(row_completion_tokens or 0),
+        )
+        for row_model, row_prompt_tokens, row_completion_tokens in cached_rows
+    )
 
     # Overhead p95
     overheads_stmt = select(RequestAudit.overhead_ms).order_by(RequestAudit.id.desc()).limit(200)
@@ -563,17 +686,26 @@ async def get_gateway_stats(
     else:
         p95_overhead = 0.0
 
-    # Active keys count
+    # Active keys count & current month spend per key
     keys_stmt = select(ApiKey).where(ApiKey.active.is_(True))
     keys = (await db.execute(keys_stmt)).scalars().all()
     active_keys_count = len(keys)
+
+    current_month = datetime.datetime.now(datetime.UTC).strftime("%Y-%m")
+    spend_stmt = select(SpendMonthly.key_id, SpendMonthly.spend_usd).where(
+        SpendMonthly.month == current_month
+    )
+    spend_rows = (await db.execute(spend_stmt)).all()
+    spend_by_key = {int(key_id): float(spend_usd or 0.0) for key_id, spend_usd in spend_rows}
 
     key_stats = [
         {
             "id": k.id,
             "name": k.name,
             "prefix": k.key_prefix,
+            "active": k.active,
             "monthly_budget_usd": k.monthly_budget_usd,
+            "monthly_spend_usd": round(spend_by_key.get(k.id, 0.0), 4),
             "rate_limit_rpm": k.rate_limit_rpm,
             "burst": k.burst,
         }
@@ -601,27 +733,77 @@ async def list_recent_requests(
     db: AsyncSession = Depends(get_db),
 ) -> list[RequestLogResponse]:
     """Retrieve paginated recent request audit logs (metadata only)."""
-    stmt = (
-        select(RequestAudit).order_by(RequestAudit.id.desc()).offset(offset).limit(min(limit, 100))
-    )
-    audits = (await db.execute(stmt)).scalars().all()
+    safe_limit = min(max(limit, 1), 100)
+    safe_offset = max(offset, 0)
 
-    return [
-        RequestLogResponse(
-            id=a.id,
-            request_id=a.request_id,
-            key_id=a.key_id,
-            model=a.model,
-            provider=a.provider,
-            status_code=a.status_code,
-            decisions=a.decisions,
-            injection_score=a.injection_score,
-            pii_counts=a.pii_counts,
-            cache_status=a.cache_status,
-            cost_usd=a.cost_usd,
-            latency_ms=a.latency_ms,
-            overhead_ms=a.overhead_ms,
-            created_at=a.ts if a.ts else datetime.datetime.now(datetime.UTC),
+    key_rows = (await db.execute(select(ApiKey.id, ApiKey.key_prefix))).all()
+    prefix_by_key = {int(kid): kprefix for kid, kprefix in key_rows}
+
+    base_stmt = select(RequestAudit).order_by(RequestAudit.id.desc())
+    if decision is None or not decision.strip():
+        audits = (await db.execute(base_stmt.offset(safe_offset).limit(safe_limit))).scalars().all()
+    else:
+        target_decision = decision.strip().lower()
+        # Pre-filter by unambiguous SQL columns where possible before exact decision derivation
+        if target_decision in ("rate_limited", "budget_exceeded"):
+            base_stmt = base_stmt.where(RequestAudit.status_code == 429)
+        elif target_decision == "block":
+            base_stmt = base_stmt.where(RequestAudit.status_code.in_([400, 403]))
+        elif target_decision == "cached":
+            base_stmt = base_stmt.where(RequestAudit.cache_status == "hit")
+        elif target_decision == "error":
+            base_stmt = base_stmt.where(RequestAudit.status_code >= 500)
+        elif target_decision in ("allow", "flagged"):
+            base_stmt = base_stmt.where(RequestAudit.status_code < 400)
+
+        matched: list[RequestAudit] = []
+        scan_offset = 0
+        batch_size = 200
+        needed = safe_offset + safe_limit
+        while len(matched) < needed:
+            batch = (
+                (await db.execute(base_stmt.offset(scan_offset).limit(batch_size))).scalars().all()
+            )
+            if not batch:
+                break
+            for item in batch:
+                if _derive_audit_decision(item) == target_decision:
+                    matched.append(item)
+                    if len(matched) >= needed:
+                        break
+            if len(batch) < batch_size:
+                break
+            scan_offset += batch_size
+        audits = matched[safe_offset:needed]
+
+    results: list[RequestLogResponse] = []
+    for a in audits:
+        decisions_dict = a.decisions if isinstance(a.decisions, dict) else {}
+        key_prefix = decisions_dict.get("key_prefix") or (
+            prefix_by_key.get(a.key_id) if a.key_id is not None else None
         )
-        for a in audits
-    ]
+        error_code = decisions_dict.get("reason") if a.status_code >= 400 else None
+        results.append(
+            RequestLogResponse(
+                id=a.id,
+                request_id=a.request_id,
+                key_id=a.key_id,
+                key_prefix=str(key_prefix) if key_prefix is not None else None,
+                model=a.model,
+                provider=a.provider,
+                status_code=a.status_code,
+                decision=_derive_audit_decision(a),
+                decisions=decisions_dict,
+                injection_score=a.injection_score,
+                pii_counts=a.pii_counts or {},
+                cache_status=a.cache_status,
+                prompt_tokens=int(a.prompt_tokens or 0),
+                completion_tokens=int(a.completion_tokens or 0),
+                cost_usd=a.cost_usd,
+                latency_ms=a.latency_ms,
+                overhead_ms=a.overhead_ms,
+                error_code=str(error_code) if error_code is not None else None,
+                created_at=a.ts if a.ts else datetime.datetime.now(datetime.UTC),
+            )
+        )
+    return results

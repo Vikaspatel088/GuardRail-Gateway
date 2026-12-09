@@ -63,6 +63,14 @@ class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
 
+class StreamOptions(BaseModel):
+    """Streaming options matching OpenAI API specification."""
+
+    include_usage: bool = False
+
+    model_config = ConfigDict(extra="ignore")
+
+
 class ChatCompletionRequest(BaseModel):
     """Request payload for /v1/chat/completions."""
 
@@ -79,6 +87,9 @@ class ChatCompletionRequest(BaseModel):
     n: int | None = Field(default=1, ge=1, le=10, description="Completions to generate")
     stream: bool | None = Field(
         default=False, description="Whether to stream response tokens via SSE"
+    )
+    stream_options: StreamOptions | None = Field(
+        default=None, description="Additional options for streaming responses"
     )
     stop: str | list[str] | None = Field(default=None, description="Stop sequence(s)")
     max_tokens: int | None = Field(default=None, ge=1, description="Maximum tokens to generate")
@@ -148,12 +159,28 @@ class ChatCompletionResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class StreamFunctionCallDelta(BaseModel):
+    """Incremental function call delta in a streaming chunk."""
+
+    name: str | None = None
+    arguments: str | None = None
+
+
+class StreamToolCallDelta(BaseModel):
+    """Incremental tool call delta adhering to OpenAI streaming format."""
+
+    index: int = 0
+    id: str | None = None
+    type: Literal["function"] | None = None
+    function: StreamFunctionCallDelta | None = None
+
+
 class ChatDelta(BaseModel):
     """Delta update in streaming chunk."""
 
     role: Literal["assistant"] | None = None
     content: str | None = None
-    tool_calls: list[ToolCall] | None = None
+    tool_calls: list[StreamToolCallDelta] | None = None
 
 
 class ChatCompletionChunkChoice(BaseModel):

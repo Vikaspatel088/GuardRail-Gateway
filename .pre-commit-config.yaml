@@ -1,31 +1,25 @@
 # Pre-commit configuration for GuardRail Gateway
 repos:
-  - repo: local
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.0
     hooks:
       - id: ruff
-        name: ruff-check
-        entry: .venv/Scripts/ruff.exe check --fix
-        language: system
-        types: [python]
+        args: [--fix]
         files: ^(gateway|tests)/
-
       - id: ruff-format
-        name: ruff-format
-        entry: .venv/Scripts/ruff.exe format --check
-        language: system
-        types: [python]
         files: ^(gateway|tests)/
 
+  - repo: local
+    hooks:
       - id: mypy
         name: mypy-strict
-        entry: .venv/Scripts/mypy.exe gateway
+        entry: mypy gateway
         language: system
         pass_filenames: false
         always_run: true
 
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
       - id: gitleaks
-        name: gitleaks-detect
-        entry: C:/Users/Vikas/AppData/Local/Microsoft/WinGet/Packages/Gitleaks.Gitleaks_Microsoft.Winget.Source_8wekyb3d8bbwe/gitleaks.exe dir --no-banner -c .gitleaks.toml
-        language: system
-        pass_filenames: false
-        always_run: true
+        args: [--config, .gitleaks.toml]

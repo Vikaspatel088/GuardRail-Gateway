@@ -1,0 +1,48 @@
+# Version control & editor artifacts
+.git
+.gitignore
+.pre-commit-config.yaml
+.gitleaks.toml
+.github
+.vscode
+.idea
+
+# Secrets & local environment files (never copy into container image)
+.env
+.env.*
+!.env.example
+
+# Python virtualenvs & caches
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.hypothesis
+.coverage
+.coverage.*
+coverage.xml
+htmlcov
+
+# Frontend source, dependencies & build artifacts (built by dashboard/Dockerfile)
+dashboard
+node_modules
+
+# Tests, benchmarks, loadtests, scripts & docs (not needed by gateway runtime)
+tests
+benchmarks
+loadtest
+scripts
+docs
+*.pdf
+*.md
+Makefile
+LICENSE
+docker-compose.yml
+*.log
+*.sqlite*
+*.db
