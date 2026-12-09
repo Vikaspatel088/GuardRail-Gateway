@@ -16,6 +16,7 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - REDIS_FAIL_CLOSED=true
       - ADMIN_TOKEN=${ADMIN_TOKEN:?ADMIN_TOKEN must be set before starting GuardRail Gateway}
+      - CACHE_HMAC_SECRET=${CACHE_HMAC_SECRET:?CACHE_HMAC_SECRET must be set before starting GuardRail Gateway}
       - MOCK_PROVIDER_ENABLED=true
       - MOCK_DEFAULT_LATENCY_MS=20
       - UPSTREAM_OPENAI_API_BASE=${UPSTREAM_OPENAI_API_BASE:-https://api.openai.com/v1}
@@ -70,6 +71,11 @@ services:
       - redisdata:/data
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
     security_opt:
       - no-new-privileges:true
     networks:

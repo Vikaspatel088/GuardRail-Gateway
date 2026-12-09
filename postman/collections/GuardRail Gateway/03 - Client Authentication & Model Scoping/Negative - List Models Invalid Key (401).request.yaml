@@ -1,0 +1,13 @@
+$kind: http-request
+name: 'Negative - List Models Invalid Key (401)'
+method: GET
+url: '{{base_url}}/v1/models'
+order: 2000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer gr_live_invalid_nonexistent_secret'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Rejects invalid client API key (401)', () => pm.response.to.have.status(401));

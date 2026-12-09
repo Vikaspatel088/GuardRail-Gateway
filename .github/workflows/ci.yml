@@ -106,10 +106,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pytest pytest-asyncio pytest-cov httpx hypothesis openai
-      - name: Verify Postgres & Redis Readiness
+      - name: Verify Postgres & Redis Readiness and Migrations
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
+          PYTHONPATH: .
         run: |
           python -c "import redis; r = redis.from_url('redis://localhost:6379/0', socket_timeout=2); assert r.ping(), 'Redis ping failed'"
           pg_isready -h localhost -p 5432 -U postgres
+          python -m alembic upgrade head
+          python -m alembic current
       - name: Run Real Redis Multiprocess & Concurrency Tests (Zero Skips)
         env:
           DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
@@ -129,8 +134,8 @@ jobs:
           REDIS_URL: redis://localhost:6379/0
           PYTHONPATH: .
         run: |
-          python -m pytest tests/ -v --ignore=tests/integration/test_auth_cache_multiprocess.py -m "not benchmark" --cov=gateway --cov-report=term-missing --cov-fail-under=85
-          python -m pytest tests/ -v -m benchmark
+          python -m pytest tests/ -v -rs -m "not benchmark" --cov=gateway --cov-report=term-missing --cov-fail-under=85
+          python -m pytest tests/ -v -rs -m benchmark
 
   docker-compose-smoke:
     runs-on: ubuntu-latest
@@ -138,15 +143,35 @@ jobs:
       - uses: actions/checkout@v4
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-      - name: Verify Compose Fails Without ADMIN_TOKEN
+      - name: Verify Compose Fails Without ADMIN_TOKEN or CACHE_HMAC_SECRET
         run: |
-          if ADMIN_TOKEN= docker compose config --quiet 2>/dev/null; then
+          if ADMIN_TOKEN= CACHE_HMAC_SECRET=ci_dummy_hmac_secret docker compose config --quiet 2>/dev/null; then
             echo "ERROR: docker compose allowed empty ADMIN_TOKEN"
+            exit 1
+          fi
+          if ADMIN_TOKEN=ci_dummy_admin CACHE_HMAC_SECRET= docker compose config --quiet 2>/dev/null; then
+            echo "ERROR: docker compose allowed empty CACHE_HMAC_SECRET"
             exit 1
           fi
       - name: Generate Ephemeral CI Admin Token & Validate Config
         run: |
           echo "ADMIN_TOKEN=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          echo "CACHE_HMAC_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+      - name: Verify Production Overlay Unpublishes Direct HTTP Ports
+        run: |
+          POSTGRES_PASSWORD=ci_ephemeral_pg \
+          GUARDRAIL_DOMAIN=ci.guardrail.example \
+          ALLOWED_ORIGINS='["https://ci.guardrail.example"]' \
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config > /tmp/prod-merged.yml
+          python3 -c '
+          import re
+          text = open("/tmp/prod-merged.yml").read()
+          # Gateway and dashboard must have no host published ports in merged prod config; only caddy publishes 80/443
+          assert "published: \"8080\"" not in text and "8080:8080" not in text, "Gateway port 8080 exposed in prod overlay!"
+          assert "published: \"3000\"" not in text and "3000:8080" not in text, "Dashboard port 3000 exposed in prod overlay!"
+          assert "caddy:" in text and ("published: \"443\"" in text or "443:443" in text), "Caddy HTTPS ingress missing in prod overlay!"
+          '
+          docker run --rm -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile
       - name: Validate Compose Config & Launch Stack
         run: |
           docker compose config --quiet
@@ -165,6 +190,8 @@ jobs:
           test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' guardrail-dashboard)" = "true"
           docker inspect -f '{{.HostConfig.CapDrop}}' guardrail-gateway | grep -q "ALL"
           docker inspect -f '{{.HostConfig.CapDrop}}' guardrail-dashboard | grep -q "ALL"
+          docker inspect -f '{{.HostConfig.SecurityOpt}}' guardrail-gateway | grep -q "no-new-privileges"
+          docker inspect -f '{{.HostConfig.SecurityOpt}}' guardrail-dashboard | grep -q "no-new-privileges"
           # Verify Nginx SPA fallback and security headers
           SPA_HEADERS=$(curl --fail -s -D - -o /tmp/spa.html http://localhost:3000/nonexistent-spa-route)
           grep -qi "Content-Security-Policy" <<< "$SPA_HEADERS"

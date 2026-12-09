@@ -1,0 +1,112 @@
+# Production & Hosted Deployment Overlay for GuardRail Gateway
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# Ensure ADMIN_TOKEN, POSTGRES_PASSWORD, GUARDRAIL_DOMAIN, and ALLOWED_ORIGINS
+# are configured in your production environment or secret manager.
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: guardrail-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      GUARDRAIL_DOMAIN: ${GUARDRAIL_DOMAIN:?GUARDRAIL_DOMAIN must be set for HTTPS}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - guardrail-net
+    depends_on:
+      dashboard:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: "0.50"
+
+  gateway:
+    # Unpublish direct HTTP port in production so all external traffic terminates TLS via Caddy
+    ports: !reset []
+    environment:
+      - GATEWAY_ENV=production
+      - GATEWAY_HOST=0.0.0.0
+      - GATEWAY_PORT=8080
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-guardrail_gateway}
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_FAIL_CLOSED=true
+      - ADMIN_TOKEN=${ADMIN_TOKEN:?ADMIN_TOKEN must be set}
+      - CACHE_HMAC_SECRET=${CACHE_HMAC_SECRET:?CACHE_HMAC_SECRET must be set}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:?ALLOWED_ORIGINS must be set (e.g. ["https://gateway.example.com"])}
+      - METRICS_AUTH_REQUIRED=true
+      - ENABLE_PROMPT_LOGGING=false
+      - MOCK_PROVIDER_ENABLED=${MOCK_PROVIDER_ENABLED:-false}
+      - UPSTREAM_OPENAI_API_BASE=${UPSTREAM_OPENAI_API_BASE:-https://api.openai.com/v1}
+      - UPSTREAM_OPENAI_API_KEY=${UPSTREAM_OPENAI_API_KEY:-}
+      - LOG_LEVEL=INFO
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          memory: 1024m
+          cpus: "2.00"
+
+  dashboard:
+    ports: !reset []
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: "0.50"
+
+  postgres:
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-guardrail_gateway}
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 1024m
+          cpus: "1.00"
+
+  redis:
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "1.00"
+
+volumes:
+  caddy_data:
+  caddy_config:

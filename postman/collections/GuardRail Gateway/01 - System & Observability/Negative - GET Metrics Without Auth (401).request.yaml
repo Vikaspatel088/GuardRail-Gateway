@@ -1,0 +1,15 @@
+$kind: http-request
+name: 'Negative - GET Metrics Without Auth (401)'
+method: GET
+url: '{{base_url}}/metrics'
+order: 4000
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Rejects unauthenticated /metrics scrape (401)', () => pm.response.to.have.status(401));
+      pm.test('Returns OpenAI-compatible error envelope', () => {
+          const body = pm.response.json();
+          pm.expect(body.error).to.be.an('object');
+          pm.expect(body.error.message).to.include('Authentication required');
+      });

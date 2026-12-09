@@ -1,0 +1,13 @@
+$kind: http-request
+name: 'Negative - Revoked Key Rejected Immediately (401)'
+method: GET
+url: '{{base_url}}/v1/models'
+order: 3000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{tight_key}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Revoked API key rejected immediately (401)', () => pm.response.to.have.status(401));

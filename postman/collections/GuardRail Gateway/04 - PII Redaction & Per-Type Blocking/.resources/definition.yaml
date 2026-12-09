@@ -1,0 +1,4 @@
+$kind: collection
+name: '04 - PII Redaction & Per-Type Blocking'
+description: 'Verifies PII masking, formatted phone & email detection, dry-run inspection, and strict per-type blocking.'
+order: 4000

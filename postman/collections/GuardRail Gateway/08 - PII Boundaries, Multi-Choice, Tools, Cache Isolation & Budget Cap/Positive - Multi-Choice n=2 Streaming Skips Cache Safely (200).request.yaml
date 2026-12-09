@@ -1,0 +1,38 @@
+$kind: http-request
+name: 'Positive - Multi-Choice n=2 Streaming Skips Cache Safely (200)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 8000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{tenant_a_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o",
+      "n": 2,
+      "temperature": 0.0,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Multi choice streaming probe."
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('n=2 streaming succeeds cleanly (200 SSE)', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.headers.get('Content-Type')).to.include('text/event-stream');
+          pm.expect(pm.response.headers.get('X-Cache-Lookup')).to.not.eql('HIT');
+          pm.expect(pm.response.text()).to.include('data: [DONE]');
+      });

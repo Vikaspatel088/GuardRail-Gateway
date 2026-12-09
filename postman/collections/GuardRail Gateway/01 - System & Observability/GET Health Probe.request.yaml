@@ -1,0 +1,13 @@
+$kind: http-request
+name: 'GET Health Probe'
+method: GET
+url: '{{base_url}}/health'
+order: 2000
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Status 200 OK', () => pm.response.to.have.status(200));
+      pm.test('Status is ok', () => {
+          pm.expect(pm.response.json().status).to.eql('ok');
+      });

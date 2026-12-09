@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'Negative - Monthly Budget Hard Stop Enforced (429)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 10000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{budget_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o",
+      "max_tokens": 200,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Budget cap verification request."
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Monthly budget exhaustion rejects with 429', () => pm.response.to.have.status(429));
+      pm.test('Returns monthly_budget_exceeded code', () => {
+          pm.expect(pm.response.json().error.code).to.eql('monthly_budget_exceeded');
+      });

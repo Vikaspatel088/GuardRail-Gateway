@@ -1,0 +1,32 @@
+$kind: http-request
+name: 'Positive - Cache Hit on Tenant A Repeat Request (200)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 6000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{tenant_a_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o",
+      "temperature": 0.0,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Cache {{cache_nonce}} tenant-cache@example.com"
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Tenant A identical request returns X-Cache-Lookup: HIT', () => {
+          pm.response.to.have.status(200);
+          pm.expect(pm.response.headers.get('X-Cache-Lookup')).to.eql('HIT');
+          pm.expect(pm.response.json().choices[0].message.content).to.include('tenant-cache@example.com');
+      });

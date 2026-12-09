@@ -1,0 +1,4 @@
+$kind: collection
+name: '01 - System & Observability'
+description: 'Root index, liveness/readiness probes, and protected Prometheus metrics.'
+order: 1000

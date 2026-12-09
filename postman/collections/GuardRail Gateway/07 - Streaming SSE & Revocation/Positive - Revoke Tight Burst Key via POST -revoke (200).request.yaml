@@ -1,0 +1,16 @@
+$kind: http-request
+name: 'Positive - Revoke Tight Burst Key via POST /revoke (200)'
+method: POST
+url: '{{base_url}}/admin/keys/{{tight_key_id}}/revoke'
+order: 2000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Revocation returns 200', () => pm.response.to.have.status(200));
+      pm.test('Key active status becomes false', () => {
+          pm.expect(pm.response.json().active).to.eql(false);
+      });

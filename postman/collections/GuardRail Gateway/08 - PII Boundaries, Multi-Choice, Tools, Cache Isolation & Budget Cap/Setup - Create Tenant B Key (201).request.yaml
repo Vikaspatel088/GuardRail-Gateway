@@ -1,0 +1,32 @@
+$kind: http-request
+name: 'Setup - Create Tenant B Key (201)'
+method: POST
+url: '{{base_url}}/admin/keys'
+order: 4000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "name": "Postman Cache Tenant B",
+      "rate_limit_rpm": 120,
+      "burst": 20,
+      "monthly_budget_usd": 25.0,
+      "allowed_models": [
+        "gpt-4o"
+      ],
+      "pii_mode": "mask",
+      "injection_mode": "block",
+      "restore_pii": true
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Tenant B key created (201)', () => pm.response.to.have.status(201));
+      pm.environment.set('tenant_b_key', pm.response.json().plaintext_key);
+      pm.environment.set('tenant_b_id', String(pm.response.json().id));

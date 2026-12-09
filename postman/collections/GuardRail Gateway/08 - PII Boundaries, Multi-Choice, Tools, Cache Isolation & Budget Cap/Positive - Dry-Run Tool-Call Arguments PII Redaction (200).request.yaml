@@ -1,0 +1,45 @@
+$kind: http-request
+name: 'Positive - Dry-Run Tool-Call Arguments PII Redaction (200)'
+method: POST
+url: '{{base_url}}/admin/dry-run'
+order: 2000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "messages": [
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_test_01",
+              "type": "function",
+              "function": {
+                "name": "send_receipt",
+                "arguments": "{\"recipient\":\"tool.user@example.com\"}"
+              }
+            }
+          ]
+        }
+      ],
+      "pii_mode": "mask",
+      "injection_mode": "block"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Tool-call dry-run returns 200 OK', () => pm.response.to.have.status(200));
+      pm.test('Redacts email inside assistant tool_calls function arguments', () => {
+          const body = pm.response.json();
+          const args = body.redacted_messages[0].tool_calls[0].function.arguments;
+          pm.expect(body.pii_detected_counts.email).to.eql(1);
+          pm.expect(args).to.not.include('tool.user@example.com');
+          pm.expect(args).to.include('[EMAIL_1_');
+      });

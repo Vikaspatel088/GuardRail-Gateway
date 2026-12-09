@@ -1,0 +1,27 @@
+$kind: http-request
+name: 'Positive - Rate Limit Burst Request 2 of 2 (200)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 3000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{tight_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-4o",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Rate token 2"
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Burst token 2 admitted (200)', () => pm.response.to.have.status(200));

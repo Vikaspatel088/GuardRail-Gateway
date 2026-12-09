@@ -1,0 +1,40 @@
+$kind: http-request
+name: 'Positive - Create Primary API Key (201)'
+method: POST
+url: '{{base_url}}/admin/keys'
+order: 4000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "name": "Postman Suite Primary Key",
+      "rate_limit_rpm": 120,
+      "burst": 20,
+      "monthly_budget_usd": 50.0,
+      "allowed_models": [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "mock-llm"
+      ],
+      "pii_mode": "mask",
+      "pii_type_config": {},
+      "injection_mode": "block",
+      "restore_pii": true
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Created key returns 201', () => pm.response.to.have.status(201));
+      pm.test('Discloses plaintext_key once with gr_live_ prefix', () => {
+          const body = pm.response.json();
+          pm.expect(body.plaintext_key).to.match(/^gr_live_/);
+          pm.expect(body.id).to.be.a('number');
+          pm.environment.set('client_api_key', body.plaintext_key);
+          pm.environment.set('main_key_id', String(body.id));
+      });

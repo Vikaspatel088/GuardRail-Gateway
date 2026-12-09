@@ -1,0 +1,16 @@
+$kind: http-request
+name: 'Negative - List Models Missing Auth (401)'
+method: GET
+url: '{{base_url}}/v1/models'
+order: 1000
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Rejects missing client auth (401)', () => pm.response.to.have.status(401));
+      pm.test('Uses OpenAI error schema with missing_api_key code', () => {
+          const err = pm.response.json().error;
+          pm.expect(err).to.be.an('object');
+          pm.expect(err.type).to.eql('invalid_request_error');
+          pm.expect(err.code).to.eql('missing_api_key');
+      });

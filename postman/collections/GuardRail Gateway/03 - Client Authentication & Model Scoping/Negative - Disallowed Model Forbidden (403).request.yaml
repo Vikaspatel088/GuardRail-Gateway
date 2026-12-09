@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'Negative - Disallowed Model Forbidden (403)'
+method: POST
+url: '{{base_url}}/v1/chat/completions'
+order: 5000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{client_api_key}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "model": "gpt-3.5-turbo",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello"
+        }
+      ]
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Enforces allowed_models policy (403)', () => pm.response.to.have.status(403));
+      pm.test('Returns model_not_allowed error code', () => {
+          const err = pm.response.json().error;
+          pm.expect(err.code).to.eql('model_not_allowed');
+      });

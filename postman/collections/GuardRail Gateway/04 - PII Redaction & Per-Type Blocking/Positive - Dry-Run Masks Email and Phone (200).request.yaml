@@ -1,0 +1,38 @@
+$kind: http-request
+name: 'Positive - Dry-Run Masks Email and Phone (200)'
+method: POST
+url: '{{base_url}}/admin/dry-run'
+order: 1000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+  - key: 'Content-Type'
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Contact security@enterprise.com or +1-555-019-2834 for onboarding."
+        }
+      ],
+      "pii_mode": "mask",
+      "injection_mode": "block"
+    }
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Dry-run returns 200 OK', () => pm.response.to.have.status(200));
+      pm.test('Masks both email and international formatted phone', () => {
+          const body = pm.response.json();
+          const out = body.redacted_messages[0].content;
+          pm.expect(body.pii_detected_counts.email).to.eql(1);
+          pm.expect(body.pii_detected_counts.phone).to.eql(1);
+          pm.expect(out).to.not.include('security@enterprise.com');
+          pm.expect(out).to.not.include('+1-555-019-2834');
+          pm.expect(out).to.include('[EMAIL_1_');
+          pm.expect(out).to.include('[PHONE_1_');
+      });

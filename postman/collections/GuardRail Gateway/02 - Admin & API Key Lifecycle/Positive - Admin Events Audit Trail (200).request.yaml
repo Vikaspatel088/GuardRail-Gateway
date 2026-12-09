@@ -1,0 +1,18 @@
+$kind: http-request
+name: 'Positive - Admin Events Audit Trail (200)'
+method: GET
+url: '{{base_url}}/admin/events'
+order: 7000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Status 200 OK', () => pm.response.to.have.status(200));
+      pm.test('Contains create_key and update_key events', () => {
+          const actions = pm.response.json().map((e) => e.action);
+          pm.expect(actions).to.include('create_key');
+          pm.expect(actions).to.include('update_key');
+      });

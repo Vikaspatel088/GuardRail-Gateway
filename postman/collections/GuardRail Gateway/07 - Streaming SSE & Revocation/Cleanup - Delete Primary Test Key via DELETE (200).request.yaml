@@ -1,0 +1,18 @@
+$kind: http-request
+name: 'Cleanup - Delete Primary Test Key via DELETE (200)'
+method: DELETE
+url: '{{base_url}}/admin/keys/{{main_key_id}}'
+order: 4000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('DELETE revokes primary test key cleanly (200)', () => pm.response.to.have.status(200));
+      pm.test('Key marked inactive and revoked_at set', () => {
+          const body = pm.response.json();
+          pm.expect(body.active).to.eql(false);
+          pm.expect(body.revoked_at).to.be.a('string');
+      });

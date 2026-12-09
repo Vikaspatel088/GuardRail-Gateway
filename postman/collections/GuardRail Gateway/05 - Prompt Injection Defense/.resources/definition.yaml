@@ -1,0 +1,4 @@
+$kind: collection
+name: '05 - Prompt Injection Defense'
+description: 'Positive benign prompt handling, blocked injection verification, and deduplicated finding inspection.'
+order: 5000

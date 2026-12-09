@@ -1,0 +1,23 @@
+$kind: http-request
+name: 'Positive - Audit Logs Exclude Newly Tested Raw PII Values (200)'
+method: GET
+url: '{{base_url}}/admin/requests?limit=50'
+order: 11000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+queryParams:
+  - key: 'limit'
+    value: '50'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Audit logs returned cleanly (200)', () => pm.response.to.have.status(200));
+      pm.test('Audit rows omit all raw PII values across email, card, aadhaar, and pan', () => {
+          const text = pm.response.text();
+          pm.expect(text).to.not.include('tenant-cache@example.com');
+          pm.expect(text).to.not.include('4000 0011 2233 4451');
+          pm.expect(text).to.not.include('2345 6789 0124');
+          pm.expect(text).to.not.include('ABCPE1234F');
+      });

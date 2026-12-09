@@ -1,0 +1,20 @@
+$kind: http-request
+name: 'Cleanup - Revoke Tenant A, Tenant B, and Budget Keys'
+method: DELETE
+url: '{{base_url}}/admin/keys/{{tenant_a_id}}'
+order: 12000
+headers:
+  - key: 'Authorization'
+    value: 'Bearer {{admin_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      pm.test('Tenant A revoked (200)', () => pm.response.to.have.status(200));
+      const headers = { Authorization: `Bearer ${pm.environment.get('admin_token')}` };
+      for (const varName of ['tenant_b_id', 'budget_key_id']) {
+          const id = pm.environment.get(varName);
+          if (id) {
+              pm.sendRequest({ url: `${pm.environment.get('base_url')}/admin/keys/${id}`, method: 'DELETE', header: headers });
+          }
+      }
