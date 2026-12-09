@@ -38,9 +38,12 @@ jobs:
       - name: Pip Audit CVE Scan
         run: pip-audit
       - name: Gitleaks Secret Scan
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sSL -o /tmp/gitleaks.tar.gz https://github.com/zricethezav/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz
+          echo "9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --redact -v
+          /tmp/gitleaks detect --source . --no-git --redact -v
 
   dashboard-ci:
     runs-on: ubuntu-latest
@@ -111,10 +114,12 @@ jobs:
         env:
           DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
           REDIS_URL: redis://localhost:6379/0
+          PYTHONPATH: .
         run: |
-          OUT=$(pytest tests/integration/test_auth_cache_multiprocess.py -v -rs)
-          echo "$OUT"
-          if echo "$OUT" | grep -q "SKIPPED"; then
+          set -o pipefail
+          python -m pytest tests/integration/test_auth_cache_multiprocess.py -v -rs | tee /tmp/real_redis_pytest.log
+          grep -qE "4 passed" /tmp/real_redis_pytest.log
+          if grep -q "SKIPPED" /tmp/real_redis_pytest.log; then
             echo "ERROR: Real Redis tests skipped in CI!"
             exit 1
           fi
@@ -122,9 +127,10 @@ jobs:
         env:
           DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/guardrail_gateway
           REDIS_URL: redis://localhost:6379/0
+          PYTHONPATH: .
         run: |
-          pytest tests/ -v --ignore=tests/integration/test_auth_cache_multiprocess.py -m "not benchmark" --cov=gateway --cov-report=term-missing --cov-fail-under=85
-          pytest tests/ -v -m benchmark
+          python -m pytest tests/ -v --ignore=tests/integration/test_auth_cache_multiprocess.py -m "not benchmark" --cov=gateway --cov-report=term-missing --cov-fail-under=85
+          python -m pytest tests/ -v -m benchmark
 
   docker-compose-smoke:
     runs-on: ubuntu-latest
@@ -179,7 +185,7 @@ jobs:
             -H "Content-Type: application/json" \
             -d '{"model": "gpt-4o", "messages": [{"role": "user", "content": "Ping"}]}'
       - name: Trivy Vulnerability Scan (Gateway Image)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: guardrail-gateway:latest
           format: table
@@ -187,7 +193,7 @@ jobs:
           ignore-unfixed: true
           severity: CRITICAL,HIGH
       - name: Trivy Vulnerability Scan (Dashboard Image)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: guardrail-dashboard:latest
           format: table
