@@ -467,14 +467,21 @@ async def dry_run_pipeline(
     elif payload.injection_mode in ("block", "flag") and highest_score >= flag_threshold:
         decision = "flagged_injection"
 
-    findings: list[dict[str, Any]] = [
-        {"rule_id": m.rule_id, "severity": m.severity, "reason": m.reason} for m in all_l1_matches
-    ]
-    seen_rules = {f["rule_id"] for f in findings}
+    findings_by_rule: dict[str, dict[str, Any]] = {}
+    for m in all_l1_matches:
+        prev = findings_by_rule.get(m.rule_id)
+        if prev is None or float(m.severity) > float(prev["severity"]):
+            findings_by_rule[m.rule_id] = {
+                "rule_id": m.rule_id,
+                "severity": m.severity,
+                "reason": m.reason,
+            }
     for lf in l2_findings:
-        if lf["rule_id"] not in seen_rules:
-            findings.append(lf)
-            seen_rules.add(lf["rule_id"])
+        rule_id = str(lf["rule_id"])
+        prev = findings_by_rule.get(rule_id)
+        if prev is None or float(lf["severity"]) > float(prev["severity"]):
+            findings_by_rule[rule_id] = lf
+    findings = list(findings_by_rule.values())
 
     return DryRunResponse(
         redacted_messages=redacted_msgs,

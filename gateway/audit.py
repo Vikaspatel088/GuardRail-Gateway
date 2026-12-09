@@ -14,21 +14,55 @@ from gateway.storage.models import RequestAudit
 
 logger = logging.getLogger(__name__)
 
-# Regular expressions for scrubbing potential secrets from logs
+# Regular expressions for scrubbing potential secrets and sensitive URLs from logs
 AUTH_HEADER_REGEX = re.compile(
-    r"(Bearer\s+gr_live_[a-zA-Z0-9_-]+|gr_live_[a-zA-Z0-9_-]{16,})", re.IGNORECASE
+    r"(Bearer\s+gr_live_[a-zA-Z0-9_-]+|gr_live_[a-zA-Z0-9_-]{12,})", re.IGNORECASE
 )
 PROVIDER_SECRET_REGEX = re.compile(
-    r"\b(?:sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{30,}|AKIA[0-9A-Z]{16})\b"
+    r"\b(?:sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{16,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"
 )
-GENERIC_BEARER_REGEX = re.compile(r"Bearer\s+[\w\.\-]+", re.IGNORECASE)
+GENERIC_BEARER_REGEX = re.compile(r"Bearer\s+[\w\.\-~+/=]+", re.IGNORECASE)
+URL_CREDENTIALS_REGEX = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s:@/]+):([^\s@/]+)@")
+URL_QUERY_SECRET_REGEX = re.compile(
+    r"([?&](?:token|admin_token|access_token|api_key|apikey|key|secret|password|authorization)=)([^&\s'\"]+)",
+    re.IGNORECASE,
+)
+
+_LOG_PII_DETECTOR: Any = None
+
+
+def _get_log_pii_detector() -> Any:
+    global _LOG_PII_DETECTOR
+    if _LOG_PII_DETECTOR is None:
+        from gateway.detectors.pii_rules import PIIRuleDetector
+
+        _LOG_PII_DETECTOR = PIIRuleDetector()
+    return _LOG_PII_DETECTOR
 
 
 def _scrub_secret_text(text: str) -> str:
-    """Redact API keys, provider secrets, and Bearer tokens from a string."""
+    """Redact API keys, provider secrets, credentialed URLs, Bearer tokens, and raw PII."""
     scrubbed = AUTH_HEADER_REGEX.sub("[REDACTED_API_KEY]", text)
     scrubbed = PROVIDER_SECRET_REGEX.sub("[REDACTED_SECRET]", scrubbed)
-    return GENERIC_BEARER_REGEX.sub("Bearer [REDACTED]", scrubbed)
+    scrubbed = URL_CREDENTIALS_REGEX.sub(r"\1[REDACTED_CREDENTIALS]@", scrubbed)
+    scrubbed = URL_QUERY_SECRET_REGEX.sub(r"\1[REDACTED]", scrubbed)
+    scrubbed = GENERIC_BEARER_REGEX.sub("Bearer [REDACTED]", scrubbed)
+
+    # Scrub structured PII (email, phone, Aadhaar, PAN, credit card, secrets) from bounded log text
+    scan_target = scrubbed[:64_000]
+    detector = _get_log_pii_detector()
+    matches = detector.find_matches(scan_target)
+    if matches:
+        parts: list[str] = []
+        cursor = 0
+        for m in matches:
+            parts.append(scan_target[cursor : m.norm_start])
+            parts.append(f"[REDACTED_{m.pii_type.upper()}]")
+            cursor = m.norm_end
+        parts.append(scan_target[cursor:])
+        scrubbed = "".join(parts) + scrubbed[len(scan_target) :]
+
+    return scrubbed
 
 
 def _scrub_log_value(val: Any) -> Any:
@@ -67,7 +101,7 @@ class JSONFormatter(logging.Formatter):
         if hasattr(record, "request_id"):
             log_obj["request_id"] = record.request_id
         if record.exc_info:
-            log_obj["exception"] = self.formatException(record.exc_info)
+            log_obj["exception"] = _scrub_secret_text(self.formatException(record.exc_info))
         return json.dumps(log_obj)
 
 
@@ -142,7 +176,11 @@ async def record_request_audit(
             )
         elif status_code in (400, 403):
             primary_decision = "block"
-        elif status_code >= 500 or error_code == "stream_error":
+        elif (
+            status_code >= 500
+            or status_code == 499
+            or error_code in ("stream_error", "upstream_timeout", "client_disconnected")
+        ):
             primary_decision = "error"
         elif cache_status == "hit" or "cache_hit" in pipeline_dec:
             primary_decision = "cached"

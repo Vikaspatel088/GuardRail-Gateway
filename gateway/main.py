@@ -1,5 +1,6 @@
 """GuardRail Gateway main FastAPI application."""
 
+import asyncio
 import contextlib
 import hmac
 import json
@@ -9,6 +10,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
+import anyio
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
@@ -34,7 +36,7 @@ from gateway.metrics import (
     export_metrics,
 )
 from gateway.middleware.auth import authenticate_api_key
-from gateway.middleware.cache import ExactMatchCache
+from gateway.middleware.cache import ExactMatchCache, resolve_cache_hmac_secret
 from gateway.middleware.injection import get_injection_engine
 from gateway.middleware.limits import RequestSecurityMiddleware
 from gateway.middleware.pii import (
@@ -175,6 +177,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Initialize shared injection defense engine once at startup
     get_injection_engine()
 
+    # Validate dedicated cache HMAC secret upfront when caching is enabled in production
+    if settings.cache_enabled and settings.gateway_env.lower() == "production":
+        resolve_cache_hmac_secret()
+
     # 2. Database initialization
     try:
         await init_db()
@@ -184,14 +190,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # 3. Redis connection initialization
     redis_instance = None
+    redis_healthy = False
     try:
         redis_instance = await get_redis_client()
-        logger.info("Redis client connected.")
+        redis_healthy = await storage_redis.check_redis_health()
+        if redis_healthy:
+            logger.info("Redis client connected.")
+        else:
+            logger.warning("Redis configured but unreachable at startup.")
     except Exception as exc:
         logger.warning("Redis initialization error: %s", exc)
 
     # 4. State & Middleware Managers
-    if redis_instance is not None:
+    if redis_instance is not None and redis_healthy:
         rate_limiter = TokenBucketRateLimiter(redis_instance)
         budget_manager = BudgetManager(redis_instance)
         exact_cache = ExactMatchCache(redis_instance, default_ttl_sec=settings.cache_ttl_seconds)
@@ -201,6 +212,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             failure_threshold=settings.circuit_breaker_failure_threshold,
             cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
         )
+    else:
+        rate_limiter = None
+        budget_manager = None
+        exact_cache = None
+        primary_circuit_breaker = None
 
     # 5. Shared HTTP client pool & Providers
     http_client = httpx.AsyncClient(
@@ -237,13 +253,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if http_client:
         await http_client.aclose()
     await close_redis()
+    primary_circuit_breaker = None
+    if gateway_router is not None:
+        gateway_router.circuit_breaker = None
     logger.info("GuardRail Gateway shutdown complete.")
 
 
 app = FastAPI(
     title="GuardRail Gateway",
     description="Self-hosted, OpenAI-compatible proxy with PII defense, prompt injection detection, rate limits, budgets and caching.",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.debug else None,
     openapi_url=(
@@ -346,6 +365,24 @@ async def general_exception_handler(request: Request, exc: Exception) -> JSONRes
 # ---------------------------------------------------------------------------
 # System Endpoints: Health, Readiness, and Prometheus Metrics
 # ---------------------------------------------------------------------------
+
+
+@app.get("/", tags=["system"])
+async def root_info() -> dict[str, Any]:
+    """Provide helpful API index for browsers opening the gateway root port directly."""
+    return {
+        "service": "GuardRail Gateway",
+        "version": app.version,
+        "status": "ok",
+        "endpoints": {
+            "health": "/health",
+            "ready": "/ready",
+            "chat_completions": "/v1/chat/completions",
+            "models": "/v1/models",
+            "admin_stats": "/admin/stats",
+        },
+        "dashboard_note": "Open the GuardRail Dashboard UI on port 3000 (Vite dev or Docker Nginx).",
+    }
 
 
 @app.get("/health", tags=["system"])
@@ -817,7 +854,13 @@ async def chat_completions(
         )
 
     router = get_active_router()
-    if active_cb and router.circuit_breaker is None:
+    if active_cb is not None and (
+        router.circuit_breaker is None
+        or (
+            isinstance(router.circuit_breaker, RedisCircuitBreaker)
+            and router.circuit_breaker.redis is not redis_conn
+        )
+    ):
         router.circuit_breaker = active_cb
 
     estimated_tokens = sum(len(str(m.content).split()) for m in payload.messages) + (
@@ -1229,9 +1272,34 @@ async def chat_completions(
         stream_iter = router.stream_complete(payload)
         first_item: tuple[ChatCompletionChunk, str] | None = None
         try:
-            first_item = await anext(stream_iter)
+            if settings.upstream_timeout_seconds > 0:
+                first_item = await asyncio.wait_for(
+                    anext(stream_iter), timeout=settings.upstream_timeout_seconds
+                )
+            else:
+                first_item = await anext(stream_iter)
         except StopAsyncIteration:
             first_item = None
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                with contextlib.suppress(Exception):
+                    await stream_iter.aclose()
+                REQUESTS_TOTAL.labels(
+                    status_code="499",
+                    key_prefix=api_key.key_prefix,
+                    provider="router",
+                    decision="client_disconnected",
+                ).inc()
+                await _reconcile_reserved_budget(0.0)
+                await _record_rejection_audit(
+                    499,
+                    "client_disconnected",
+                    "client_disconnected",
+                    provider="router",
+                    pii_counts=pii_context.detected_counts,
+                    injection_score=max_injection_score,
+                )
+            raise
         except TimeoutError as timeout_exc:
             with contextlib.suppress(Exception):
                 await stream_iter.aclose()
@@ -1319,11 +1387,22 @@ async def chat_completions(
             provider_usage: UsageInfo | None = None
             stream_completed = False
             stream_errored = False
+            stream_timed_out = False
+            stream_cancelled = False
 
             async def _iter_chunks() -> AsyncGenerator[tuple[ChatCompletionChunk, str], None]:
                 if first_item is not None:
                     yield first_item
-                async for item in stream_iter:
+                while True:
+                    try:
+                        if settings.upstream_timeout_seconds > 0:
+                            item = await asyncio.wait_for(
+                                anext(stream_iter), timeout=settings.upstream_timeout_seconds
+                            )
+                        else:
+                            item = await anext(stream_iter)
+                    except StopAsyncIteration:
+                        break
                     yield item
 
             try:
@@ -1358,6 +1437,25 @@ async def chat_completions(
 
                 stream_completed = True
                 yield "data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                stream_cancelled = True
+                logger.info(
+                    "Client disconnected or request cancelled during SSE stream %s", request_id
+                )
+                raise
+            except TimeoutError as timeout_err:
+                stream_errored = True
+                stream_timed_out = True
+                logger.warning("Upstream SSE stream idle timeout: %s", timeout_err)
+                err_chunk = {
+                    "error": {
+                        "message": "Upstream stream timed out.",
+                        "type": "api_error",
+                        "param": None,
+                        "code": "upstream_timeout",
+                    }
+                }
+                yield f"data: {json.dumps(err_chunk)}\n\n"
             except Exception as stream_err:
                 stream_errored = True
                 logger.error("Error during streaming generation: %s", stream_err)
@@ -1371,110 +1469,139 @@ async def chat_completions(
                 }
                 yield f"data: {json.dumps(err_chunk)}\n\n"
             finally:
-                with contextlib.suppress(Exception):
-                    await stream_iter.aclose()
+                with anyio.CancelScope(shield=True):
+                    with contextlib.suppress(Exception):
+                        await stream_iter.aclose()
 
-                total_duration_ms = (time.perf_counter() - stream_start) * 1000.0
+                    total_duration_ms = (time.perf_counter() - stream_start) * 1000.0
 
-                if provider_usage is not None:
-                    actual_prompt_tokens = provider_usage.prompt_tokens
-                    actual_completion_tokens = provider_usage.completion_tokens
-                    actual_cost = calculate_cost(
-                        payload.model, actual_prompt_tokens, actual_completion_tokens
-                    )
-                elif has_delivered_output:
-                    actual_prompt_tokens = prompt_tokens_est
-                    combined_text = "".join(redacted_content_parts)
-                    if tool_arg_parts:
-                        combined_text = f"{combined_text} {' '.join(tool_arg_parts)}"
-                    actual_completion_tokens = len(combined_text.split())
-                    actual_cost = calculate_cost(
-                        payload.model, actual_prompt_tokens, actual_completion_tokens
-                    )
-                else:
-                    actual_prompt_tokens = 0
-                    actual_completion_tokens = 0
-                    actual_cost = 0.0
-
-                await _reconcile_reserved_budget(actual_cost)
-
-                if (
-                    stream_completed
-                    and not stream_errored
-                    and has_delivered_output
-                    and not tool_arg_parts
-                    and final_finish_reason != "tool_calls"
-                    and settings.cache_enabled
-                    and active_cache is not None
-                    and redis_available
-                    and not active_cache.should_skip_cache(payload)
-                ):
-                    redacted_cached_resp = ChatCompletionResponse(
-                        id=stream_id,
-                        created=stream_created,
-                        model=stream_model,
-                        choices=[
-                            ChatCompletionChoice(
-                                index=0,
-                                message=ChatResponseMessage(
-                                    role="assistant",
-                                    content="".join(redacted_content_parts),
-                                ),
-                                finish_reason=final_finish_reason or "stop",
-                            )
-                        ],
-                        usage=provider_usage
-                        or UsageInfo(
-                            prompt_tokens=actual_prompt_tokens,
-                            completion_tokens=actual_completion_tokens,
-                            total_tokens=actual_prompt_tokens + actual_completion_tokens,
-                        ),
-                    )
-                    await active_cache.set(
-                        key_id=api_key.id,
-                        request=payload,
-                        response=redacted_cached_resp,
-                        pii_mode=api_key.pii_mode,
-                        pii_type_config=api_key.pii_type_config,
-                        restore_pii=api_key.restore_pii,
-                        pii_context=pii_context,
-                    )
-
-                REQUESTS_TOTAL.labels(
-                    status_code="200",
-                    key_prefix=api_key.key_prefix,
-                    provider=provider_used,
-                    decision="stream_error" if stream_errored else "allowed_streaming",
-                ).inc()
-                LATENCY_TOTAL.observe(total_duration_ms / 1000.0)
-
-                if not audit_recorded:
-                    audit_recorded = True
-                    try:
-                        await record_request_audit(
-                            session=db,
-                            request_id=request_id,
-                            key_id=api_key.id,
-                            model=payload.model,
-                            provider=provider_used,
-                            status_code=200,
-                            decisions={
-                                "pipeline": pipeline_decisions,
-                                "provider": provider_used,
-                                "key_prefix": api_key.key_prefix,
-                            },
-                            injection_score=max_injection_score,
-                            pii_counts=pii_context.detected_counts,
-                            cache_status="miss",
-                            prompt_tokens=actual_prompt_tokens,
-                            completion_tokens=actual_completion_tokens,
-                            cost_usd=actual_cost,
-                            latency_ms=total_duration_ms,
-                            overhead_ms=overhead_ms,
-                            error_code="stream_error" if stream_errored else None,
+                    if provider_usage is not None:
+                        actual_prompt_tokens = provider_usage.prompt_tokens
+                        actual_completion_tokens = provider_usage.completion_tokens
+                        actual_cost = calculate_cost(
+                            payload.model, actual_prompt_tokens, actual_completion_tokens
                         )
-                    except Exception as audit_err:
-                        logger.warning("Failed to record streaming audit log: %s", audit_err)
+                    elif has_delivered_output:
+                        actual_prompt_tokens = prompt_tokens_est
+                        combined_text = "".join(redacted_content_parts)
+                        if tool_arg_parts:
+                            combined_text = f"{combined_text} {' '.join(tool_arg_parts)}"
+                        actual_completion_tokens = len(combined_text.split())
+                        actual_cost = calculate_cost(
+                            payload.model, actual_prompt_tokens, actual_completion_tokens
+                        )
+                    else:
+                        actual_prompt_tokens = 0
+                        actual_completion_tokens = 0
+                        actual_cost = 0.0
+
+                    await _reconcile_reserved_budget(actual_cost)
+
+                    if (
+                        stream_completed
+                        and not stream_errored
+                        and not stream_cancelled
+                        and has_delivered_output
+                        and not tool_arg_parts
+                        and final_finish_reason != "tool_calls"
+                        and settings.cache_enabled
+                        and active_cache is not None
+                        and redis_available
+                        and not active_cache.should_skip_cache(payload)
+                    ):
+                        redacted_cached_resp = ChatCompletionResponse(
+                            id=stream_id,
+                            created=stream_created,
+                            model=stream_model,
+                            choices=[
+                                ChatCompletionChoice(
+                                    index=0,
+                                    message=ChatResponseMessage(
+                                        role="assistant",
+                                        content="".join(redacted_content_parts),
+                                    ),
+                                    finish_reason=final_finish_reason or "stop",
+                                )
+                            ],
+                            usage=provider_usage
+                            or UsageInfo(
+                                prompt_tokens=actual_prompt_tokens,
+                                completion_tokens=actual_completion_tokens,
+                                total_tokens=actual_prompt_tokens + actual_completion_tokens,
+                            ),
+                        )
+                        await active_cache.set(
+                            key_id=api_key.id,
+                            request=payload,
+                            response=redacted_cached_resp,
+                            pii_mode=api_key.pii_mode,
+                            pii_type_config=api_key.pii_type_config,
+                            restore_pii=api_key.restore_pii,
+                            pii_context=pii_context,
+                        )
+
+                    stream_decision = (
+                        "client_disconnected"
+                        if stream_cancelled
+                        else (
+                            "stream_timeout"
+                            if stream_timed_out
+                            else ("stream_error" if stream_errored else "allowed_streaming")
+                        )
+                    )
+                    stream_status_str = (
+                        "499"
+                        if stream_cancelled
+                        else ("504" if stream_timed_out else ("502" if stream_errored else "200"))
+                    )
+                    audit_status_code = int(stream_status_str)
+                    audit_error_code = (
+                        "client_disconnected"
+                        if stream_cancelled
+                        else (
+                            "upstream_timeout"
+                            if stream_timed_out
+                            else ("stream_error" if stream_errored else None)
+                        )
+                    )
+                    if stream_cancelled or stream_errored:
+                        pipeline_decisions.append(stream_decision)
+
+                    REQUESTS_TOTAL.labels(
+                        status_code=stream_status_str,
+                        key_prefix=api_key.key_prefix,
+                        provider=provider_used,
+                        decision=stream_decision,
+                    ).inc()
+                    LATENCY_TOTAL.observe(total_duration_ms / 1000.0)
+
+                    if not audit_recorded:
+                        audit_recorded = True
+                        try:
+                            await record_request_audit(
+                                session=db,
+                                request_id=request_id,
+                                key_id=api_key.id,
+                                model=payload.model,
+                                provider=provider_used,
+                                status_code=audit_status_code,
+                                decisions={
+                                    "pipeline": pipeline_decisions,
+                                    "provider": provider_used,
+                                    "key_prefix": api_key.key_prefix,
+                                },
+                                injection_score=max_injection_score,
+                                pii_counts=pii_context.detected_counts,
+                                cache_status="miss",
+                                prompt_tokens=actual_prompt_tokens,
+                                completion_tokens=actual_completion_tokens,
+                                cost_usd=actual_cost,
+                                latency_ms=total_duration_ms,
+                                overhead_ms=overhead_ms,
+                                error_code=audit_error_code,
+                            )
+                        except Exception as audit_err:
+                            logger.warning("Failed to record streaming audit log: %s", audit_err)
 
         return StreamingResponse(
             streaming_generator(),

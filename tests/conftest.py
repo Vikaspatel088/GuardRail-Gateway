@@ -182,13 +182,14 @@ async def pg_test_client(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[Asyn
 
     app.dependency_overrides[get_db] = _pg_get_db
 
-    # Test real redis health first; if offline due to Windows App Control, fallback to in-memory FakeRedis
+    # Test genuine Redis health first (rejects FakeRedis/TcpFakeServer); fallback cleanly in local mode
     real_redis_available = False
     try:
         probe = aioredis.from_url(REAL_REDIS_URL, socket_timeout=0.3, socket_connect_timeout=0.3)
         await probe.ping()
+        info = await probe.info("server")
         await probe.aclose()
-        real_redis_available = True
+        real_redis_available = isinstance(info, dict) and bool(info.get("redis_version"))
     except Exception:
         real_redis_available = False
 
@@ -219,11 +220,14 @@ async def pg_test_client(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[Asyn
 
 @pytest_asyncio.fixture
 async def real_redis() -> AsyncGenerator[aioredis.Redis, None]:
-    """Provide a Redis client connected to local Redis or in-memory fallback if daemon blocked."""
+    """Provide a genuine Redis client if running, else FakeRedis fallback for local non-real-Redis suites."""
     try:
         probe = aioredis.from_url(REAL_REDIS_URL, socket_timeout=0.3, socket_connect_timeout=0.3)
         await probe.ping()
+        info = await probe.info("server")
         await probe.aclose()
+        if not isinstance(info, dict) or not info.get("redis_version"):
+            raise RuntimeError("FakeRedis/non-Redis endpoint detected")
         client = aioredis.from_url(REAL_REDIS_URL, max_connections=300, decode_responses=True)
     except Exception:
         client = fakeredis.aioredis.FakeRedis(decode_responses=True)

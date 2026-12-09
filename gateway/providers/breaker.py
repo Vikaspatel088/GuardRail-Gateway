@@ -7,6 +7,36 @@ from redis.asyncio import Redis
 
 CircuitState = Literal["closed", "open", "half_open"]
 
+RECORD_FAILURE_SCRIPT = """
+local state_key = KEYS[1]
+local failures_key = KEYS[2]
+local opened_at_key = KEYS[3]
+local probe_lock_key = KEYS[4]
+
+local threshold = tonumber(ARGV[1])
+local now_ts = ARGV[2]
+
+local current_state = redis.call('GET', state_key)
+if current_state == 'half_open' then
+    redis.call('SET', state_key, 'open')
+    redis.call('SET', opened_at_key, now_ts)
+    redis.call('DEL', probe_lock_key)
+    return 'open'
+end
+
+local failures = redis.call('INCR', failures_key)
+redis.call('EXPIRE', failures_key, 60)
+
+if failures >= threshold then
+    redis.call('SET', state_key, 'open')
+    redis.call('SET', opened_at_key, now_ts)
+    redis.call('DEL', probe_lock_key)
+    return 'open'
+end
+
+return 'closed'
+"""
+
 
 class RedisCircuitBreaker:
     """Distributed circuit breaker maintaining state in Redis.
@@ -32,6 +62,7 @@ class RedisCircuitBreaker:
         self.failures_key = f"cb:{provider_name}:failures"
         self.opened_at_key = f"cb:{provider_name}:opened_at"
         self.probe_lock_key = f"cb:{provider_name}:probe_lock"
+        self._failure_script_sha: str | None = None
 
     async def get_state(self) -> CircuitState:
         """Determine current circuit breaker state, handling cooldown transitions."""
@@ -75,25 +106,34 @@ class RedisCircuitBreaker:
         await self.redis.delete(self.failures_key, self.opened_at_key, self.probe_lock_key)
 
     async def record_failure(self) -> CircuitState:
-        """Record an upstream failure and trip circuit to open if threshold met."""
-        state = await self.get_state()
-        if state == "half_open":
-            # Immediate re-trip on failure during probe
-            await self.redis.set(self.state_key, "open")
-            await self.redis.set(self.opened_at_key, str(time.time()))
-            await self.redis.delete(self.probe_lock_key)
-            return "open"
-
-        failures = await self.redis.incr(self.failures_key)
-        await self.redis.expire(self.failures_key, 60)
-
-        if failures >= self.failure_threshold:
-            await self.redis.set(self.state_key, "open")
-            await self.redis.set(self.opened_at_key, str(time.time()))
-            await self.redis.delete(self.probe_lock_key)
-            return "open"
-
-        return "closed"
+        """Atomically record an upstream failure and trip circuit to open if threshold is met."""
+        now_ts = str(time.time())
+        try:
+            if self._failure_script_sha is None:
+                self._failure_script_sha = await self.redis.script_load(RECORD_FAILURE_SCRIPT)
+            raw_state = await self.redis.evalsha(
+                self._failure_script_sha,
+                4,
+                self.state_key,
+                self.failures_key,
+                self.opened_at_key,
+                self.probe_lock_key,
+                str(self.failure_threshold),
+                now_ts,
+            )
+        except Exception:
+            raw_state = await self.redis.eval(
+                RECORD_FAILURE_SCRIPT,
+                4,
+                self.state_key,
+                self.failures_key,
+                self.opened_at_key,
+                self.probe_lock_key,
+                str(self.failure_threshold),
+                now_ts,
+            )
+        state_str = raw_state.decode("utf-8") if isinstance(raw_state, bytes) else str(raw_state)
+        return "open" if state_str == "open" else "closed"
 
     async def is_available(self) -> bool:
         """Return True if requests are permitted to attempt provider execution.

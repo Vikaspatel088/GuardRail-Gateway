@@ -89,17 +89,40 @@ class OpenAILikeProvider(BaseLLMProvider):
 
                 async for line in response.aiter_lines():
                     line = line.strip()
-                    if not line:
+                    if not line or line.startswith(":"):
                         continue
-                    if line.startswith("data: "):
-                        data_str = line[6:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk_dict = json.loads(data_str)
-                            yield ChatCompletionChunk.model_validate(chunk_dict)
-                        except Exception as parse_err:
-                            logger.debug("Skipping unparseable SSE chunk: %s", parse_err)
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk_dict = json.loads(data_str)
+                    except json.JSONDecodeError as parse_err:
+                        logger.warning("Malformed JSON in upstream SSE chunk: %s", parse_err)
+                        raise RuntimeError(
+                            "Malformed SSE chunk received from upstream provider"
+                        ) from parse_err
+
+                    if (
+                        isinstance(chunk_dict, dict)
+                        and "error" in chunk_dict
+                        and "choices" not in chunk_dict
+                    ):
+                        err_obj = chunk_dict.get("error")
+                        err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+                        logger.warning(
+                            "Upstream provider returned SSE error chunk (code=%s)", err_code
+                        )
+                        raise RuntimeError("Upstream provider returned an SSE error event")
+
+                    try:
+                        yield ChatCompletionChunk.model_validate(chunk_dict)
+                    except Exception as schema_err:
+                        logger.warning("Invalid upstream SSE chunk schema: %s", schema_err)
+                        raise RuntimeError(
+                            "Invalid SSE chunk schema from upstream provider"
+                        ) from schema_err
         except (httpx.TimeoutException, TimeoutError) as exc:
             raise TimeoutError("Upstream stream timed out") from exc
         except httpx.HTTPError as exc:

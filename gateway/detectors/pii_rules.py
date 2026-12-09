@@ -136,19 +136,19 @@ def calculate_shannon_entropy(data: str) -> float:
 EMAIL_REGEX = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 
 # Indian Phone & E.164
-# +91 or 0 followed by 10 digits starting with 6-9, or raw 10 digits (strict boundaries)
-INDIAN_PHONE_REGEX = re.compile(r"(?<![\w+])(?:\+91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}\b(?!-\d)")
-E164_PHONE_REGEX = re.compile(r"(?<![\w+])\+[1-9]\d{6,14}\b(?!-\d)")
+# +91 or 0 followed by 10 digits starting with 6-9, or raw 10 digits (strict horizontal boundaries)
+INDIAN_PHONE_REGEX = re.compile(r"(?<![\w+])(?:\+91[ \t-]?|0)?[6-9]\d{4}[ \t-]?\d{5}\b(?!-\d)")
+E164_PHONE_REGEX = re.compile(r"(?<![\w+])\+[1-9](?:[ \t-]?\d){6,14}\b(?![ \t-]?\d)")
 
 # Indian Aadhaar (12 digits, cannot start with 0 or 1)
-AADHAAR_REGEX = re.compile(r"\b[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b")
+AADHAAR_REGEX = re.compile(r"\b[2-9]\d{3}[ \t-]?\d{4}[ \t-]?\d{4}\b")
 
 # Indian PAN: 5 uppercase letters (4th is entity type), 4 digits, 1 uppercase letter
 PAN_REGEX = re.compile(r"\b[a-zA-Z]{3}[cphfatbljgCPHFATBLJG][a-zA-Z]\d{4}[a-zA-Z]\b")
 
-# Credit Cards: 13 to 19 digits with optional spaces/dashes (supports standard 4x4 and Amex 4-6-5)
+# Credit Cards: 13 to 19 digits with optional horizontal spaces/dashes (4x4 and Amex 4-6-5)
 CREDIT_CARD_REGEX = re.compile(
-    r"\b(?:\d{4}[\s-]?){3}\d{1,7}\b|\b\d{4}[\s-]?\d{6}[\s-]?\d{4,5}\b|\b\d{13,19}\b"
+    r"\b(?:\d{4}[ \t-]?){3}\d{1,7}\b|\b\d{4}[ \t-]?\d{6}[ \t-]?\d{4,5}\b|\b\d{13,19}\b"
 )
 
 # Secrets: OpenAI, GitHub, AWS
@@ -197,7 +197,10 @@ class PIIRuleDetector:
                 matches.append(PIIMatch("phone", m.group(), m.start(), m.end()))
 
         for m in E164_PHONE_REGEX.finditer(text):
-            if not any(match.norm_start <= m.start() < match.norm_end for match in matches):
+            e164_digits = [c for c in m.group() if c.isdigit()]
+            if 7 <= len(e164_digits) <= 15 and not any(
+                match.norm_start <= m.start() < match.norm_end for match in matches
+            ):
                 matches.append(PIIMatch("phone", m.group(), m.start(), m.end()))
 
         # Sort matches by start position

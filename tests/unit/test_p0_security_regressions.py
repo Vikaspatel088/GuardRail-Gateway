@@ -267,6 +267,8 @@ def test_phone_regex_boundaries_positive_and_negative() -> None:
         "Call 98765-43210",
         "Dial +14155552671",
         "Dial +442071838750",
+        "Support +1-555-019-2834",
+        "Office +44 20 7946 0958",
     ]
     for sample in positives:
         matches = [m for m in detector.find_matches(sample) if m.pii_type == "phone"]
@@ -280,6 +282,7 @@ def test_phone_regex_boundaries_positive_and_negative() -> None:
         "9876543210-1234",  # Hyphenated numeric identifier
         "Delta +12",  # Too short for E.164
         "Offset +12345",  # Too short for E.164
+        "Version +1-2-3-4",  # Too short for E.164
         "foo+14155552671",  # Preceded by identifier char
         "+12345678901234567",  # >15 digits (exceeds E.164 max)
     ]

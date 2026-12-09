@@ -44,6 +44,7 @@ The following table documents every route exposed by `gateway.main:app`:
 
 | Method | Path | Auth Required | Scope / Purpose |
 | :--- | :--- | :--- | :--- |
+| `GET` | `/` | None | Root service index and dashboard URL hint |
 | `GET` | `/health` | None | Liveness health probe |
 | `GET` | `/ready` | None | Readiness probe (verifies Postgres & Redis connections) |
 | `GET` | `/metrics` | Admin Token (when enabled) | Prometheus / OpenMetrics scrape endpoint |

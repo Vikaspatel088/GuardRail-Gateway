@@ -1,6 +1,7 @@
 """Request limits, streaming body size validation, timeout enforcement, and header security middleware."""
 
 import asyncio
+import contextlib
 import contextvars
 import uuid
 
@@ -121,6 +122,7 @@ class RequestSecurityMiddleware:
         bytes_received = 0
         too_large_bytes: int | None = None
         response_started = False
+        first_byte_event = asyncio.Event()
 
         async def guarded_receive() -> Message:
             nonlocal bytes_received, too_large_bytes
@@ -140,6 +142,7 @@ class RequestSecurityMiddleware:
                 return
             if message["type"] == "http.response.start":
                 response_started = True
+                first_byte_event.set()
                 raw_headers = list(message.get("headers") or [])
                 existing_keys = {k.lower() for k, _ in raw_headers}
                 sec_headers: list[tuple[bytes, bytes]] = [
@@ -160,29 +163,58 @@ class RequestSecurityMiddleware:
 
         try:
             if apply_timeout:
-                await asyncio.wait_for(
-                    self.app(scope, guarded_receive, guarded_send),
-                    timeout=settings.request_timeout_seconds,
-                )
+
+                async def _invoke_app() -> None:
+                    await self.app(scope, guarded_receive, guarded_send)
+
+                app_task: asyncio.Task[None] = asyncio.create_task(_invoke_app())
+                first_byte_task: asyncio.Task[bool] = asyncio.create_task(first_byte_event.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {app_task, first_byte_task},
+                        timeout=settings.request_timeout_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        first_byte_task.cancel()
+                        app_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await app_task
+                        with contextlib.suppress(BaseException):
+                            await first_byte_task
+                        if not response_started:
+                            resp = JSONResponse(
+                                status_code=504,
+                                content={
+                                    "error": {
+                                        "message": "Gateway request timed out.",
+                                        "type": "api_error",
+                                        "param": None,
+                                        "code": "request_timeout",
+                                    }
+                                },
+                            )
+                            await self._send_with_security_headers(
+                                resp, scope, receive, send, request_id
+                            )
+                        return
+
+                    first_byte_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await first_byte_task
+                    await app_task
+                except asyncio.CancelledError:
+                    first_byte_task.cancel()
+                    app_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await app_task
+                    with contextlib.suppress(BaseException):
+                        await first_byte_task
+                    raise
             else:
                 await self.app(scope, guarded_receive, guarded_send)
         except _PayloadTooLargeError as size_exc:
             too_large_bytes = size_exc.bytes_received
-        except TimeoutError:
-            if not response_started:
-                resp = JSONResponse(
-                    status_code=504,
-                    content={
-                        "error": {
-                            "message": "Gateway request timed out.",
-                            "type": "api_error",
-                            "param": None,
-                            "code": "request_timeout",
-                        }
-                    },
-                )
-                await self._send_with_security_headers(resp, scope, receive, send, request_id)
-            return
 
         if too_large_bytes is not None and not response_started:
             resp = JSONResponse(

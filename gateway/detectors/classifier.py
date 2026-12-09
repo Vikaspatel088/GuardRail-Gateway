@@ -11,12 +11,14 @@ import hashlib
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from gateway.config import settings
 
 logger = logging.getLogger(__name__)
+_SHA256_HEX_REGEX = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -257,7 +259,16 @@ class TFIDFLogisticClassifier:
         raw_bytes = self.weights_path.read_bytes()
         actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
-        if self.expected_sha256 and actual_sha256.lower() != self.expected_sha256.lower():
+        expected = (self.expected_sha256 or "").strip()
+        if not expected or not _SHA256_HEX_REGEX.fullmatch(expected):
+            logger.critical(
+                "Classifier weights integrity check failed: missing or malformed expected SHA-256 checksum."
+            )
+            raise RuntimeError(
+                "Classifier weights integrity check failed: missing or malformed expected SHA-256 checksum."
+            )
+
+        if actual_sha256.lower() != expected.lower():
             logger.critical(
                 "Classifier weights integrity check failed! Expected %s, got %s",
                 self.expected_sha256,

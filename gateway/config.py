@@ -98,6 +98,10 @@ class Settings(BaseSettings):
         default=True, description="Enable request caching (requires post-redacted text)"
     )
     cache_ttl_seconds: int = Field(default=3600, description="Exact-match cache TTL in seconds")
+    cache_hmac_secret: str | None = Field(
+        default=None,
+        description="Dedicated HMAC secret for hashing PII cache values (required when caching in production)",
+    )
 
     # Injection Classifier Layer (Day 4: TF-IDF + Logistic Regression)
     # Single source of truth for injection flag/block thresholds across middleware, classifier, and admin API.

@@ -5,6 +5,8 @@ import logging
 import secrets
 from collections.abc import AsyncGenerator
 
+from redis.exceptions import RedisError
+
 from gateway.providers.base import BaseLLMProvider
 from gateway.providers.breaker import RedisCircuitBreaker
 from gateway.schemas import (
@@ -42,6 +44,31 @@ class ResilientRouter:
     def circuit_breaker(self, value: RedisCircuitBreaker | None) -> None:
         self.breaker = value
 
+    async def _is_primary_available(self) -> bool:
+        if not self.breaker:
+            return True
+        try:
+            return await self.breaker.is_available()
+        except (OSError, RedisError) as exc:
+            logger.warning("Circuit breaker availability check skipped due to Redis error: %s", exc)
+            return True
+
+    async def _record_breaker_success(self) -> None:
+        if not self.breaker:
+            return
+        try:
+            await self.breaker.record_success()
+        except (OSError, RedisError) as exc:
+            logger.warning("Circuit breaker success update skipped due to Redis error: %s", exc)
+
+    async def _record_breaker_failure(self) -> None:
+        if not self.breaker:
+            return
+        try:
+            await self.breaker.record_failure()
+        except (OSError, RedisError) as exc:
+            logger.warning("Circuit breaker failure update skipped due to Redis error: %s", exc)
+
     async def complete(
         self, request: ChatCompletionRequest
     ) -> tuple[ChatCompletionResponse, str, int]:
@@ -51,23 +78,20 @@ class ResilientRouter:
             (response, provider_used: "primary" | "fallback", retries: int)
         """
         # 1. Check if Primary Circuit Breaker is available
-        primary_available = True
-        if self.breaker:
-            primary_available = await self.breaker.is_available()
+        primary_available = await self._is_primary_available()
 
         last_exc: Exception | None = None
         if primary_available:
             for attempt in range(self.max_retries + 1):
                 try:
                     response = await self.primary.complete(request)
-                    if self.breaker:
-                        await self.breaker.record_success()
+                    await self._record_breaker_success()
                     return response, "primary", attempt
                 except Exception as exc:
                     last_exc = exc
                     logger.warning("Primary attempt %d failed: %s", attempt + 1, exc)
-                    if self.breaker and attempt == self.max_retries:
-                        await self.breaker.record_failure()
+                    if attempt == self.max_retries:
+                        await self._record_breaker_failure()
 
                     if attempt < self.max_retries:
                         # Exponential backoff with jitter
@@ -105,9 +129,7 @@ class ResilientRouter:
         Fallback only occurs if primary fails BEFORE yielding any chunk,
         preventing mid-stream corruption of an already-started SSE response.
         """
-        primary_available = True
-        if self.breaker:
-            primary_available = await self.breaker.is_available()
+        primary_available = await self._is_primary_available()
 
         last_exc: Exception | None = None
         if primary_available:
@@ -116,14 +138,12 @@ class ResilientRouter:
                 async for chunk in self.primary.stream_complete(request):
                     yielded_any = True
                     yield chunk, "primary"
-                if self.breaker:
-                    await self.breaker.record_success()
+                await self._record_breaker_success()
                 return
             except Exception as exc:
                 last_exc = exc
                 logger.warning("Primary streaming error: %s", exc)
-                if self.breaker:
-                    await self.breaker.record_failure()
+                await self._record_breaker_failure()
                 if yielded_any:
                     # Do not fall over mid-stream after partial output was already emitted
                     raise

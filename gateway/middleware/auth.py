@@ -161,25 +161,26 @@ async def authenticate_api_key(
                     cache_allowed = False
             except Exception:
                 cache_allowed = False
+            detached_snapshot = ApiKey(
+                id=resolved_key.id,
+                name=resolved_key.name,
+                key_hash=resolved_key.key_hash,
+                key_prefix=resolved_key.key_prefix,
+                rate_limit_rpm=resolved_key.rate_limit_rpm,
+                burst=resolved_key.burst,
+                monthly_budget_usd=resolved_key.monthly_budget_usd,
+                allowed_models=list(resolved_key.allowed_models or []),
+                pii_mode=resolved_key.pii_mode,
+                pii_type_config=dict(resolved_key.pii_type_config or {}),
+                injection_mode=resolved_key.injection_mode,
+                restore_pii=resolved_key.restore_pii,
+                active=resolved_key.active,
+                created_at=resolved_key.created_at,
+                revoked_at=resolved_key.revoked_at,
+            )
             if cache_allowed:
-                cached_snapshot = ApiKey(
-                    id=resolved_key.id,
-                    name=resolved_key.name,
-                    key_hash=resolved_key.key_hash,
-                    key_prefix=resolved_key.key_prefix,
-                    rate_limit_rpm=resolved_key.rate_limit_rpm,
-                    burst=resolved_key.burst,
-                    monthly_budget_usd=resolved_key.monthly_budget_usd,
-                    allowed_models=list(resolved_key.allowed_models or []),
-                    pii_mode=resolved_key.pii_mode,
-                    pii_type_config=dict(resolved_key.pii_type_config or {}),
-                    injection_mode=resolved_key.injection_mode,
-                    restore_pii=resolved_key.restore_pii,
-                    active=resolved_key.active,
-                    created_at=resolved_key.created_at,
-                    revoked_at=resolved_key.revoked_at,
-                )
-                global_auth_cache.put(incoming_hash, cached_snapshot, version=key_version)
+                global_auth_cache.put(incoming_hash, detached_snapshot, version=key_version)
+            resolved_key = detached_snapshot
 
     api_key = resolved_key
 

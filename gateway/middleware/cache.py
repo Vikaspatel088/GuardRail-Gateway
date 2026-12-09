@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import secrets
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -26,6 +27,29 @@ from gateway.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+_EPHEMERAL_DEV_CACHE_SECRET: bytes = secrets.token_bytes(32)
+
+
+def resolve_cache_hmac_secret() -> bytes:
+    """Resolve dedicated HMAC key for PII cache hashing without static fallbacks or ADMIN_TOKEN reuse."""
+    raw = (settings.cache_hmac_secret or "").strip()
+    admin_raw = (settings.admin_token or "").strip()
+
+    if raw:
+        if admin_raw and hmac.compare_digest(raw, admin_raw):
+            raise RuntimeError("CACHE_HMAC_SECRET must be distinct from ADMIN_TOKEN.")
+        if settings.gateway_env.lower() == "production" and len(raw) < 16:
+            raise RuntimeError(
+                "CACHE_HMAC_SECRET must be at least 16 characters in production environments."
+            )
+        return raw.encode("utf-8")
+
+    if settings.gateway_env.lower() == "production":
+        raise RuntimeError(
+            "CACHE_HMAC_SECRET must be set when request caching is enabled in production."
+        )
+
+    return _EPHEMERAL_DEV_CACHE_SECRET
 
 
 def _canonicalize_message_content(content: Any, pii_context: PIIRedactionContext | None) -> str:
@@ -114,7 +138,7 @@ def compute_scope_and_prompt_hashes(
     ]
     prompt_str = "\n".join(non_sys_messages).strip()
     if pii_context is not None and pii_context.redacted_values:
-        hmac_secret = (settings.admin_token or "guardrail-cache-hmac-default").encode("utf-8")
+        hmac_secret = resolve_cache_hmac_secret()
         value_digests = [
             hmac.new(
                 hmac_secret,

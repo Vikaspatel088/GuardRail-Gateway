@@ -87,12 +87,14 @@ class InjectionDefenseEngine:
             if norm_decoded not in candidates:
                 candidates.append(norm_decoded)
 
-        # 1. L1 Heuristic Evaluation across all candidates
-        l1_matches: list[HeuristicMatch] = []
+        # 1. L1 Heuristic Evaluation across all candidates (deduplicate by rule_id keeping highest severity)
+        l1_by_rule: dict[str, HeuristicMatch] = {}
         for cand in candidates:
-            cand_matches = self.heuristic_detector.detect(cand)
-            if cand_matches:
-                l1_matches.extend(cand_matches)
+            for m in self.heuristic_detector.detect(cand):
+                existing = l1_by_rule.get(m.rule_id)
+                if existing is None or m.severity > existing.severity:
+                    l1_by_rule[m.rule_id] = m
+        l1_matches: list[HeuristicMatch] = list(l1_by_rule.values())
 
         l1_max_score = self.heuristic_detector.get_max_score(l1_matches)
         if l1_max_score >= 0.80:
